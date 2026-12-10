@@ -16,7 +16,7 @@ Key facts for an agent using these tools:
   `pro_server(action="status")` answers at once: warm-ups, what the ArcPy thread is doing, portal connections, jobs.
 - The server runs under ArcGIS Pro's own Python (`arcgispro-py3`). ArcPy cannot attach to a running ArcGIS Pro, so
   `pro_*` tools work on files on disk. `"CURRENT"` as a project path is resolved to the project open in Pro through
-  the live bridge. `live_*` needs ArcGIS Pro running with the SalahAIBridge add-in (0.1.8) on 127.0.0.1:2026.
+  the live bridge. `live_*` needs ArcGIS Pro running with the SalahAIBridge add-in (0.1.9) on 127.0.0.1:2026.
 - Portal tools sign in by themselves: the ArcGIS Pro sign-in first (`GIS("pro")`, Online or Enterprise, SSO
   included), then a profile, then `username` + `password_env`. `portal_connect(action="whoami")` shows the user,
   role and what it can do. Named connections (`connection="source"` / `"target"`) work across orgs.
@@ -55,7 +55,7 @@ MCP client entry (Claude Desktop `claude_desktop_config.json`; Antigravity takes
 ```
 
 After updating the code, fully quit and reopen the MCP client: it keeps the server process it started, and an
-editable install only takes effect in a new process. The live bridge needs the SalahAIBridge add-in (0.1.8):
+editable install only takes effect in a new process. The live bridge needs the SalahAIBridge add-in (0.1.9):
 build `SalahAIBridge\SalahAIBridge.csproj`, close ArcGIS Pro, double-click the `.esriAddinX`.
 
 ## How the server runs tools
@@ -351,7 +351,7 @@ Add an existing file to the OPEN Pro project: .sde/.gdb -> Databases (add-in 0.1
 - `path: str`
 
 #### `live_edit`
-Edit a layer of the OPEN Pro map through Pro's own edit session, so it can stay in the Contents pane (pro_* tools run outside Pro and are locked out of it). features: adds [{"attributes": {...}, "geometry": {"x","y","wkid": 4326} or Esri JSON}], updates [{"object_id", "attributes", "geometry"}], deletes [object ids] in ONE undoable edit operation; unsaved unless save=true | add_field (field, field_type) | calculate (field, expression in Python, e.g. "!POP! / !AREA!"; confirm) | status (unsaved edits, undo stack) | undo | redo | save | discard. Deletes, calculate, save and discard need confirm=True (save/discard act on EVERY unsaved edit, the user's too). Refused in read-only mode. features/status/undo/save need add-in 0.1.7+.
+Edit a layer of the OPEN Pro map through Pro's own edit session, so it can stay in the Contents pane (pro_* tools run outside Pro and are locked out of it). features: adds [{"attributes": {...}, "geometry": {"x","y","wkid": 4326} or Esri JSON}], updates [{"object_id", "attributes", "geometry"}], deletes [object ids] in ONE undoable edit operation; unsaved unless save=true | add_field (field, field_type) | calculate (field, expression in Python, e.g. "!POP! / !AREA!"; confirm; on the layer's selection when it has one) | status (unsaved edits, undo stack) | undo | redo | save | discard. layer = a name, or a path from the top of the Contents pane ("/Group/Layer") when two layers share a name: a shared name is refused, never guessed. map_name defaults to the active map. Deletes, calculate, save and discard need confirm=True (save/discard act on EVERY unsaved edit, the user's too). Refused in read-only mode. features/status/undo/save need add-in 0.1.7+; add_field/calculate in a map that is not the active one need 0.1.9+.
 
 - `action: str = 'features'`
 - `layer: str | None = None`
@@ -1222,8 +1222,9 @@ Generate a static ArcGIS Maps SDK for JS 5.0 site from a webmap_id or layer_item
 - `value_fields: list[str] | None = None`
 
 #### `webapp_github_pipeline`
-Create a public GitHub repo, push the generated static web app, and (deploy_mode='live') enable GitHub Pages.
+Create a public GitHub repo, push the generated static web app, and (deploy_mode='live') enable GitHub Pages. A repository of that name that already exists is not written to: the answer is code=repo_exists with the files that would be replaced; ask the user, then call again with overwrite=true.
 
 - `repo_name: str`
 - `token: str`
 - `deploy_mode: str = 'upload'`
+- `overwrite: bool = False`

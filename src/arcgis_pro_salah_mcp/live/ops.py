@@ -70,6 +70,74 @@ def live_run_gp(
     )
 
 
+def _version(text: Any) -> tuple[int, ...]:
+    try:
+        return tuple(int(part) for part in str(text).split("."))
+    except ValueError:
+        return (0,)
+
+
+def _match_layers(layers: list[dict], wanted: str) -> list[dict]:
+    """The listed layers ``wanted`` names, the way the add-in finds them: a name, or a 'Group/Layer' path when
+    no layer has that name, or exactly that path when it starts with '/'."""
+    key = wanted.strip().replace("\\", "/")
+    path_only = key.startswith("/")
+    key = key.lstrip("/").lower()
+
+    def path(layer: dict) -> str:
+        return str(layer.get("path") or layer.get("name") or "").lower()
+
+    if path_only:
+        return [la for la in layers if path(la) == key]
+    by_name = [la for la in layers if str(la.get("name") or "").lower() == key]
+    return by_name or [la for la in layers if path(la) == key]
+
+
+@guard
+def live_run_gp_on_layer(tool: str, layer: str, rest: list[Any], confirm: bool = False,
+                         map_name: str | None = None) -> dict:
+    """Run a geoprocessing tool whose first parameter is a layer of the open map, on exactly that layer.
+
+    Geoprocessing given a layer NAME takes the first layer of that name in the active map, so two layers of one
+    name (or a ``map_name`` that is not the active map) put the change on a layer nobody chose. Add-in 0.1.9+
+    resolves the layer itself, in ``map_name``, and refuses a name two layers share (``layers`` in run_gp);
+    with an older add-in the same refusal is made here, and ``map_name`` has to be the active map.
+    """
+    blocked = policy.check("run_gp", confirm)
+    if blocked:
+        return blocked
+    ping = client.post("ping")
+    if not ping.get("ok"):
+        return ping
+    info = ping.get("data") or {}
+    version = info.get("addin_version")
+    if _version(version) >= (0, 1, 9):
+        return client.post("run_gp", {"tool": tool, "args": [layer, *rest], "kwargs": {}, "layers": [0],
+                                      "map": map_name}, timeout=900)
+    active = info.get("active_map")
+    if map_name and str(map_name).lower() != str(active or "").lower():
+        return err(f"Add-in {version or 'older than 0.1.7'} runs this on the layer of that name in the ACTIVE map "
+                   f"({active or 'none is active'}), not in {map_name!r}. Make that map active in ArcGIS Pro, or "
+                   "install add-in 0.1.9 or later.", code="needs_addin")
+    listed = client.post("list_layers", {"map": None})
+    if not listed.get("ok"):
+        return listed
+    layers = (listed.get("data") or {}).get("layers") or []
+    hits = _match_layers(layers, layer)
+    where = active or "the active map"
+    if not hits:
+        return err(f"Layer {layer!r} not found in map {where!r}.", code="not_found")
+    if len(hits) > 1:
+        return err(f"{len(hits)} layers are named {layer!r} in map {where!r}, and nothing was changed. Say which "
+                   "one by its path from the top of the Contents pane: " +
+                   " | ".join("/" + str(h.get("path") or h.get("name")) for h in hits) + ".", code="ambiguous")
+    name = str(hits[0].get("name") or layer)
+    if len([la for la in layers if str(la.get("name") or "").lower() == name.lower()]) > 1:
+        return err(f"Add-in {version} can only pass a layer to geoprocessing by its name, and {name!r} is the name of "
+                   "more than one layer. Rename one of them, or install add-in 0.1.9 or later.", code="needs_addin")
+    return client.post("run_gp", {"tool": tool, "args": [name, *rest], "kwargs": {}}, timeout=900)
+
+
 @guard
 def live_add_layer(path: str, map_name: str | None = None) -> dict:
     """Add a dataset from disk to the active (or named) map of the open session."""

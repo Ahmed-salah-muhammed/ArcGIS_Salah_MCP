@@ -58,24 +58,40 @@ namespace SalahAIBridge
                 var input = ShowWizard(defaultDir);
                 if (input == null) return;
 
-                using var cts = new CancellationTokenSource();
-                var progress = new ProgressWindow(Title, "Creating the repository and pushing the files…", cts.Cancel);
+                // A repository of that name that already exists is never written to without asking: the first run
+                // answers repo_exists with what would be replaced, and only a "yes" runs it again with overwrite.
                 ProPython.Result res;
-                _busy = true;
-                try
+                bool overwrite = false, hidden;
+                while (true)
                 {
-                    res = await ProPython.RunModuleAsync("arcgis_pro_salah_mcp.webapp.github", new
+                    using var cts = new CancellationTokenSource();
+                    var progress = new ProgressWindow(Title, "Creating the repository and pushing the files…", cts.Cancel);
+                    _busy = true;
+                    try
                     {
-                        repo_name = input.RepoName,
-                        token = input.Token,
-                        deploy_mode = input.DeployMode,
-                        app_dir = input.AppDir,
-                    }, progress.Report, cts.Token);
-                }
-                finally
-                {
-                    _busy = false;
-                    progress.Close();
+                        res = await ProPython.RunModuleAsync("arcgis_pro_salah_mcp.webapp.github", new
+                        {
+                            repo_name = input.RepoName,
+                            token = input.Token,
+                            deploy_mode = input.DeployMode,
+                            app_dir = input.AppDir,
+                            overwrite,
+                        }, progress.Report, cts.Token);
+                    }
+                    finally
+                    {
+                        _busy = false;
+                        progress.Close();
+                    }
+                    hidden = progress.WasHidden;
+                    if (!overwrite && !res.Cancelled && !res.Ok && Str(res.Data, "code") == "repo_exists")
+                    {
+                        if (!Ui.Confirm(ExistingRepoQuestion(input, res.Data), Title))
+                            return;
+                        overwrite = true;
+                        continue;
+                    }
+                    break;
                 }
 
                 if (res.Cancelled)
@@ -93,12 +109,35 @@ namespace SalahAIBridge
                     return;
                 }
 
-                ShowResult(input, res.Data, progress.WasHidden);
+                ShowResult(input, res.Data, hidden);
             }
             catch (Exception ex)
             {
                 Ui.Error("The deployment failed.", ex.Message, Title);
             }
+        }
+
+        private static string Str(JsonElement e, string name) =>
+            e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String
+                ? v.GetString() : null;
+
+        /// <summary>The question for a repository that already exists, from the repo_exists answer.</summary>
+        private static string ExistingRepoQuestion(Input input, JsonElement data)
+        {
+            bool ours = data.TryGetProperty("made_by_salah_mcp", out var m) && m.ValueKind == JsonValueKind.True;
+            var replaced = data.TryGetProperty("files_replaced", out var f) && f.ValueKind == JsonValueKind.Array
+                ? f.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()).ToList()
+                : new List<string>();
+            string branch = Str(data, "default_branch") ?? "main";
+            string files = replaced.Count == 0
+                ? "None of its files has the name of a file of this app, so nothing in it is replaced."
+                : $"These {replaced.Count} of its files are replaced: " + string.Join(", ", replaced.Take(8)) +
+                  (replaced.Count > 8 ? ", …" : "") + ".";
+            return $"You already have a repository named \"{input.RepoName}\"" +
+                   (ours ? " (an earlier deployment from Salah MCP)." : ", and Salah MCP did not create it.") +
+                   "\n\n" + files + " Its other files stay as they are." +
+                   (input.DeployMode == "live" ? $"\nGitHub Pages is switched on for its {branch} branch." : "") +
+                   "\n\nDeploy into this repository?";
         }
 
         // ---------------------------------------------------------------------
@@ -119,7 +158,8 @@ namespace SalahAIBridge
 
             panel.Children.Add(Ui.Label("Repository name", margin: new Thickness(0, 12, 0, 4)));
             var repoBox = Ui.Input(Session.Recall("deploy.repo", "my-arcgis-app"),
-                "Letters, digits, hyphens, underscores and dots. An existing repository of yours with this name is reused.");
+                "Letters, digits, hyphens, underscores and dots. If a repository of yours already has this name, you are " +
+                "asked before anything in it is replaced.");
             panel.Children.Add(repoBox);
 
             panel.Children.Add(Ui.Label("GitHub personal access token", margin: new Thickness(0, 12, 0, 4)));

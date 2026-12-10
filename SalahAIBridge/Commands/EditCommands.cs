@@ -194,15 +194,9 @@ namespace SalahAIBridge.Commands
         public static MapMember FindMember(Map map, string name)
         {
             // Never "the first one called that": an edit or a delete must not land on the wrong layer.
-            var layers = map.GetLayersAsFlattenedList().OfType<BasicFeatureLayer>().ToList();
-            var hits = layers.Where(l => string.Equals(l.Name, name, StringComparison.OrdinalIgnoreCase)).ToList();
-            if (hits.Count == 0)
-                hits = layers.Where(l => string.Equals(MapUtil.PathOf(l), name.Replace('\\', '/'),
-                    StringComparison.OrdinalIgnoreCase)).ToList();
+            var hits = MapUtil.Match(map.GetLayersAsFlattenedList().OfType<BasicFeatureLayer>(), name);
             if (hits.Count > 1)
-                throw new InvalidOperationException(
-                    $"{hits.Count} layers are named '{name}' in map '{map.Name}'. Say which one by its path: " +
-                    string.Join(" | ", hits.Select(MapUtil.PathOf)) + ".");
+                throw MapUtil.Ambiguous(map, name, hits);
             if (hits.Count == 1) return hits[0];
 
             var tables = map.GetStandaloneTablesAsFlattenedList()

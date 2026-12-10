@@ -14,7 +14,7 @@ Key facts for an agent using these tools:
   `pro_server(action="status")` answers at once: warm-ups, what the ArcPy thread is doing, portal connections, jobs.
 - The server runs under ArcGIS Pro's own Python (`arcgispro-py3`). ArcPy cannot attach to a running ArcGIS Pro, so
   `pro_*` tools work on files on disk. `"CURRENT"` as a project path is resolved to the project open in Pro through
-  the live bridge. `live_*` needs ArcGIS Pro running with the SalahAIBridge add-in (0.1.8) on 127.0.0.1:2026.
+  the live bridge. `live_*` needs ArcGIS Pro running with the SalahAIBridge add-in (0.1.9) on 127.0.0.1:2026.
 - Portal tools sign in by themselves: the ArcGIS Pro sign-in first (`GIS("pro")`, Online or Enterprise, SSO
   included), then a profile, then `username` + `password_env`. `portal_connect(action="whoami")` shows the user,
   role and what it can do. Named connections (`connection="source"` / `"target"`) work across orgs.

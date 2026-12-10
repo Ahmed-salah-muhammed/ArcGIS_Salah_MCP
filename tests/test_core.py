@@ -3127,14 +3127,20 @@ def test_live_layer_and_selection_arguments(monkeypatch):
 
     from arcgis_pro_salah_mcp import server
 
+    def post(command, params=None, timeout=30):
+        sent.append((command, params))
+        return {"ok": True, "data": {"addin_version": "0.1.9"} if command == "ping" else {}}
+
+    monkeypatch.setattr(client, "post", post)
     sent.clear()
     server._ORIGINAL_FN["live_layer"]("pts")                 # only the layer: its info
     server._ORIGINAL_FN["live_layer"]("pts", visible=False)
     server._ORIGINAL_FN["live_map"]("selection", layer="pts")
     server._ORIGINAL_FN["live_edit"]("add_field", layer="pts", field="STATUS")
     assert server._ORIGINAL_FN["live_edit"]("calculate", layer="pts", field="A", expression="1")["code"] == "confirm_required"
-    assert [c for c, _ in sent] == ["layer_info", "layer_set", "selection", "run_gp"]
-    assert sent[3][1] == {"tool": "management.AddField", "args": ["pts", "STATUS", "TEXT"], "kwargs": {}}
+    assert [c for c, _ in sent] == ["layer_info", "layer_set", "selection", "ping", "run_gp"]
+    assert sent[4][1] == {"tool": "management.AddField", "args": ["pts", "STATUS", "TEXT"], "kwargs": {},
+                          "layers": [0], "map": None}
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -3348,7 +3354,73 @@ def test_layout_tidies_only_untouched_default_class_labels():
     assert plan.tidy_range_labels(["0.120000 - 0.450000", "0.450001 - 0.900000"]) == ["0.12 – 0.45", "0.46 – 0.90"]
     assert plan.tidy_range_labels(["Low", "High"]) is None                    # somebody's own words
     assert plan.tidy_range_labels(["10 - 20", "21 - 30"]) is None              # already written by hand
+    assert plan.tidy_range_labels(["0.5 - 1.250", "1.251 - 2.000"]) is None    # mixed decimals: typed, not Pro's
     assert plan.tidy_range_labels([]) is None
+
+    # rates and narrow classes get the decimals that keep every class apart: the decimals used to follow the
+    # largest value alone, and rates came out as '0.00 – 0.00' on every class (written into the layer)
+    rates = ["0.001200 - 0.003400", "0.003401 - 0.005100", "0.005101 - 0.012000"]
+    assert plan.tidy_range_labels(rates) == ["0.0012 – 0.0034", "0.0035 – 0.0051", "0.0052 – 0.0120"]
+    shares = ["92.100000 - 94.500000", "94.500001 - 96.000000", "96.000001 - 100.000000"]
+    assert plan.tidy_range_labels(shares) == ["92.1 – 94.5", "94.6 – 96.0", "96.1 – 100.0"]
+    assert plan.tidy_range_labels(["-5.000000 - 0.000000", "0.000001 - 5.000000"]) == ["-5 – 0", "1 – 5"]
+    # nothing to gain: classes that cannot be told apart within six decimals, or are not in order, stay as they are
+    assert plan.tidy_range_labels(["1.0000000 - 1.0000001", "1.0000002 - 1.0000003"]) is None
+    assert plan.tidy_range_labels(["5.000000 - 5.000000", "5.000001 - 9.000000"]) is None
+    for labels in (raw, rates, shares):
+        tidy = plan.tidy_range_labels(labels)
+        assert len(set(tidy)) == len(tidy) and all(" – " in t for t in tidy)
+
+
+def test_layout_text_with_a_dynamic_tag_escapes_the_users_ampersand():
+    from arcgis_pro_salah_mcp.pro import layout_render as render
+
+    # ArcGIS Pro reads text holding a <dyn/> tag as markup: a bare '&' made it print the raw tag instead
+    tag = '<dyn type="mapFrame" name="Map Frame" property="sr" srProperty="name"/>'
+    text = "Sources: Esri & OpenStreetMap <contributors>\nCoordinate system: " + tag
+    assert render.markup_safe(text) == ("Sources: Esri &amp; OpenStreetMap &lt;contributors&gt;\n"
+                                        "Coordinate system: " + tag)
+    assert render.markup_safe("Esri & OSM") == "Esri & OSM"                   # no tag: shown as written
+    assert render.markup_safe(tag + " & " + tag) == tag + " &amp; " + tag
+    assert render.markup_safe(None) is None and render.markup_safe("") == ""
+
+
+def test_layout_overwrite_replaces_only_a_layout_pro_layout_made():
+    from arcgis_pro_salah_mcp.pro import layout_plan as plan, layout_render as render
+
+    class Element:
+        def __init__(self, name):
+            self.name = name
+
+    class Layout:
+        def __init__(self, name, made=False):
+            self.name = name
+            self._elements = [Element("Title")] + ([Element(render.MARK)] if made else [])
+
+        def listElements(self, kind="", wildcard="*"):
+            return [e for e in self._elements if wildcard in ("*", e.name)]
+
+    class Project:
+        def __init__(self, *layouts):
+            self.layouts = list(layouts)
+
+        def listLayouts(self):
+            return self.layouts
+
+    by_hand = Project(Layout("Land use"))                   # the user's own layout of that name
+    assert render._unique_name(by_hand, "Land use", True) == ("Land use 2", None, {"wanted": "Land use", "kept": True})
+    assert render._unique_name(by_hand, "Land use", False) == ("Land use 2", None, {"wanted": "Land use", "kept": False})
+    ours = Project(Layout("Land use", made=True), Layout("Land use (new)"))
+    name, old, conflict = render._unique_name(ours, "Land use", True)
+    assert name == "Land use (new 2)" and old is ours.layouts[0] and conflict is None
+    assert render._unique_name(Project(), "Land use", True) == ("Land use", None, None)
+
+    spec = {"title": "Land use in Giza, 2026", "sources": "Survey"}
+    kept = plan.review(spec, {"layout": "Land use 2", "name_conflict": {"wanted": "Land use", "kept": True}})
+    assert any("did not make it" in n and "'Land use 2'" in n for n in kept)
+    taken = plan.review(spec, {"layout": "Land use 2", "name_conflict": {"wanted": "Land use", "kept": False}})
+    assert any("overwrite=true" in n for n in taken)
+    assert not any("Land use 2" in n for n in plan.review(spec, {"layout": "Land use"}))
 
 
 def test_layout_keeps_the_data_clear_of_floating_cards():
@@ -3670,3 +3742,256 @@ def test_layout_says_when_pro_is_busy_instead_of_timing_out(monkeypatch):
     assert out["ok"] is False and out["code"] == "pro_busy" and "busy" in out["error"]
     monkeypatch.setattr(client, "post", lambda *a, **k: {"ok": True, "data": {"busy": False, "project_path": None}})
     assert layout.create_layout("CURRENT", "Land use")["code"] == "no_open_project"
+
+
+def test_live_edit_add_field_and_calculate_never_guess_the_layer(monkeypatch):
+    """Geoprocessing given a layer NAME takes the first layer of that name in the ACTIVE map: add_field and
+    calculate used to pass the bare name, past the add-in's refusal of a shared name and ignoring map_name."""
+    from arcgis_pro_salah_mcp import server
+    from arcgis_pro_salah_mcp.config import CONFIG
+    from arcgis_pro_salah_mcp.live import client
+
+    monkeypatch.setattr(CONFIG, "bridge_readonly", False)
+    sent, state = [], {"version": "0.1.9", "active": "Land use", "layers": []}
+
+    def post(command, params=None, timeout=30):
+        sent.append((command, params))
+        if command == "ping":
+            return {"ok": True, "data": {"addin_version": state["version"], "active_map": state["active"]}}
+        if command == "list_layers":
+            return {"ok": True, "data": {"layers": state["layers"]}}
+        return {"ok": True, "data": {}}
+
+    monkeypatch.setattr(client, "post", post)
+    # add-in 0.1.9 looks the layer up itself, in the map asked for, and refuses a shared name there
+    assert server.live_edit("add_field", layer="parcels", field="STATUS", map_name="Detail")["ok"]
+    assert sent[-1] == ("run_gp", {"tool": "management.AddField", "args": ["parcels", "STATUS", "TEXT"],
+                                   "kwargs": {}, "layers": [0], "map": "Detail"})
+    sent.clear()
+    assert server.live_edit("calculate", layer="parcels", field="S", expression="'x'")["code"] == "confirm_required"
+    assert sent == []                                           # refused before anything is sent
+
+    # an older add-in passes a name to geoprocessing: the refusal is made here, and nothing runs
+    state.update(version="0.1.8", layers=[{"name": "parcels", "path": "parcels"},
+                                          {"name": "parcels", "path": "Old/parcels"}, {"name": "roads"}])
+    out = server.live_edit("calculate", layer="parcels", field="S", expression="'x'", confirm=True)
+    assert out["code"] == "ambiguous" and "/parcels | /Old/parcels" in out["error"]
+    assert server.live_edit("add_field", layer="roads", field="A", map_name="Detail")["code"] == "needs_addin"
+    assert server.live_edit("add_field", layer="/Old/parcels", field="A")["code"] == "needs_addin"
+    assert server.live_edit("add_field", layer="nope", field="A")["code"] == "not_found"
+    assert "run_gp" not in [c for c, _ in sent]
+    assert server.live_edit("add_field", layer="ROADS", field="A", map_name="land use")["ok"]
+    assert sent[-1] == ("run_gp", {"tool": "management.AddField", "args": ["roads", "A", "TEXT"], "kwargs": {}})
+
+
+def _fake_github(calls, repo=None, tree=()):
+    """A GitHub API with one existing repository (``repo``, or none) for the deploy pipeline."""
+    class Reply:
+        def __init__(self, status, body=None, text=""):
+            self.status_code, self._body, self.text = status, body or {}, text
+
+        def json(self):
+            return self._body
+
+    class Fake:
+        def get(self, url, **kw):
+            calls.append(("GET", url, None))
+            if url.endswith("/user"):
+                return Reply(200, {"login": "someone"})
+            if repo and url.endswith("/repos/someone/" + repo["name"]):
+                return Reply(200, repo)
+            if repo and "/git/trees/" + repo["default_branch"] in url:
+                return Reply(200, {"tree": [{"path": p, "type": "blob"} for p in tree]})
+            return Reply(404)
+
+        def post(self, url, **kw):
+            calls.append(("POST", url, kw.get("json")))
+            if url.endswith("/user/repos"):
+                return Reply(422, text="name already exists on this account") if repo else Reply(201)
+            return Reply(201)
+
+        def put(self, url, **kw):
+            calls.append(("PUT", url, (kw.get("json") or {}).get("branch")))
+            return Reply(201)
+
+    return Fake()
+
+
+def test_deploy_never_writes_into_an_existing_repository_without_asking(tmp_path, monkeypatch):
+    import contextlib
+    import io
+    import sys
+
+    from arcgis_pro_salah_mcp.webapp import github
+
+    lone = tmp_path / "lone"                                  # an index.html alone is not a generated app
+    lone.mkdir()
+    (lone / "index.html").write_text("<html></html>", encoding="utf-8")
+    monkeypatch.setattr(github, "_requests", lambda: (_ for _ in ()).throw(AssertionError("nothing may be sent")))
+    refused = github.github_pipeline("my-app", "token", "upload", str(lone))
+    assert refused["code"] == "not_a_web_app" and "config.js" in refused["error"]
+
+    app = tmp_path / "app"
+    assert generator.create_web_app("t", webmap_id="0" * 32, out_dir=str(app))["ok"]
+    repo = {"name": "my-app", "full_name": "someone/my-app", "default_branch": "gh-pages", "private": False,
+            "html_url": "https://github.com/someone/my-app", "description": "my own notes"}
+    calls = []
+    monkeypatch.setattr(github, "_requests", lambda: _fake_github(calls, repo, tree=["index.html", "README.md"]))
+    asked = github.github_pipeline("my-app", "token", "live", str(app))
+    assert asked["ok"] is False and asked["code"] == "repo_exists" and asked["files_replaced"] == ["index.html"]
+    assert asked["made_by_salah_mcp"] is False and "did not create it" in asked["error"] and "gh-pages" in asked["error"]
+    assert not [c for c in calls if c[0] == "PUT" or c[1].endswith("/pages")]       # nothing was written
+
+    calls.clear()
+    done = github.github_pipeline("my-app", "token", "live", str(app), overwrite=True)
+    assert done["ok"] and done["data"]["existing_repository"] is True and done["data"]["branch"] == "gh-pages"
+    puts = [c for c in calls if c[0] == "PUT"]
+    assert len(puts) == 3 and {c[2] for c in puts} == {"gh-pages"}            # the branch the repository has
+    assert [c[2]["source"]["branch"] for c in calls if c[1].endswith("/pages")] == ["gh-pages"]
+
+    # add-in 0.1.8 sends no "overwrite": its dialog told the user an existing repository is reused
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(
+        {"repo_name": "my-app", "token": "t", "deploy_mode": "upload", "app_dir": str(app)})))
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        github._main()
+    line = [x for x in out.getvalue().splitlines() if x.startswith("SALAH_RESULT:")][0]
+    assert json.loads(line[len("SALAH_RESULT:"):])["ok"] is True
+
+    calls.clear()                                             # a new repository: the branch GitHub created
+    monkeypatch.setattr(github, "_requests", lambda: _fake_github(calls))
+    assert github.github_pipeline("fresh", "token", "upload", str(app))["data"]["existing_repository"] is False
+    assert {c[2] for c in calls if c[0] == "PUT"} == {"main"}
+
+
+# --- the Publish button's script, run with fake arcpy / arcgis ------------------------------------------------
+
+def _run_publish_script(monkeypatch, request, items, fail_at=None):
+    """Runs the Python that SalahAIBridge/UI/PublishButton.cs embeds, against fakes. Returns (result, events, portal)."""
+    import builtins
+    import io
+    import sys
+    import types
+
+    cs = (Path(__file__).resolve().parents[1] / "SalahAIBridge" / "UI" / "PublishButton.cs")
+    src = cs.read_text(encoding="utf-8").replace("\r\n", "\n")
+    start = src.index("private const string PublishScript =")
+    script = src[src.index('"""\n', start) + 4: src.index('\n""";', start)]
+    events, portal = [], {}
+
+    class Item:
+        def __init__(self, id, type, title="roads", keywords=(), owner="me", protected=False, forward=(), backs=()):
+            self.id, self.type, self.title, self.typeKeywords = id, type, title, list(keywords)
+            self.owner, self.protected, self._forward, self._backs, self.url = owner, protected, forward, backs, None
+
+        def related_items(self, rel, direction="forward"):
+            assert rel == "Service2Data"
+            return [portal[i] for i in (self._forward if direction == "forward" else self._backs) if i in portal]
+
+        def delete(self):
+            events.append("delete " + self.id)
+            portal.pop(self.id)
+            return True
+
+    for spec in items:
+        portal[spec["id"]] = Item(**spec)
+
+    def step(name):
+        def run(*args, **kwargs):
+            events.append(name)
+            if name == fail_at:
+                raise RuntimeError(name + " failed")
+            return types.SimpleNamespace(outputCount=0, getOutput=lambda i: "")
+        return run
+
+    class Draft:
+        def __init__(self, kind):
+            if kind == "TILE":
+                self.exportToSDDraft = lambda path: events.append("sddraft")
+
+    layer = types.SimpleNamespace(name="roads", isFeatureLayer=True, dataSource="C:/data.gdb/roads")
+    the_map = types.SimpleNamespace(name="Map", listLayers=lambda: [layer],
+                                    getWebLayerSharingDraft=lambda server, kind, service, layers=None: Draft(kind))
+    arcpy = types.ModuleType("arcpy")
+    arcpy.mp = types.SimpleNamespace(ArcGISProject=lambda path: types.SimpleNamespace(listMaps=lambda: [the_map]))
+    arcpy.Describe = lambda s: types.SimpleNamespace(shapeType="Polyline", spatialReference=types.SimpleNamespace(name="WGS 1984"))
+    arcpy.management = types.SimpleNamespace(GetCount=lambda s: ["3"])
+    arcpy.ListFields = lambda s: [types.SimpleNamespace(name="OBJECTID", type="OID"), types.SimpleNamespace(name="NAME", type="String")]
+    arcpy.server = types.SimpleNamespace(StageService=step("stage"), UploadServiceDefinition=step("upload"))
+    sharing = types.ModuleType("arcpy.sharing")
+    sharing.Publish = step("publish")
+    arcpy.sharing = sharing
+    gis_module = types.ModuleType("arcgis.gis")
+    gis_module.GIS = lambda *a: types.SimpleNamespace(
+        users=types.SimpleNamespace(me=types.SimpleNamespace(username="me")),
+        content=types.SimpleNamespace(search=lambda q, max_items=25: list(portal.values()), get=portal.get))
+    arcgis = types.ModuleType("arcgis")
+    arcgis.gis = gis_module
+    fakes = {"arcpy": arcpy, "arcpy.sharing": sharing, "arcgis": arcgis, "arcgis.gis": gis_module}
+    real_import = builtins.__import__
+
+    def script_import(name, globals=None, locals=None, fromlist=(), level=0):
+        # the script's own import: the fakes, whatever the process does with the real arcpy / arcgis
+        if name in fakes:
+            return fakes[name] if fromlist else fakes[name.split(".")[0]]
+        return real_import(name, globals, locals, fromlist, level)
+
+    script_builtins = dict(vars(builtins), __import__=script_import)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(request)))
+    out = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out)
+    try:
+        exec(compile(script, "PublishScript", "exec"), {"__name__": "__main__", "__builtins__": script_builtins})
+    except SystemExit:
+        pass
+    line = [x for x in out.getvalue().splitlines() if x.startswith("SALAH_RESULT:")][-1]
+    return json.loads(line[len("SALAH_RESULT:"):]), events, portal
+
+
+_OLD_TILE = [  # what a user may own under the title 'roads'
+    {"id": "t1", "type": "Map Service", "keywords": ["Hosted Service", "Tiled"], "forward": ["s1"]},
+    {"id": "s1", "type": "Service Definition", "backs": ["t1"]},          # the old tile layer's definition
+    {"id": "f1", "type": "Feature Service", "keywords": ["Hosted Service"], "forward": ["s2"]},
+    {"id": "s2", "type": "Service Definition", "backs": ["f1"]},          # the FEATURE layer's definition
+    {"id": "w1", "type": "Web Map"},
+    {"id": "p9", "type": "Tile Package"},                                  # a leftover whose layer is gone
+]
+_TILE_REQUEST = {"aprx": "x.aprx", "map": "Map", "layers": [{"name": "roads", "type": "TILE"}], "overwrite": True}
+
+
+def test_publish_replaces_a_tile_layer_only_after_staging_and_only_its_own_kind(monkeypatch):
+    result, events, portal = _run_publish_script(monkeypatch, _TILE_REQUEST, _OLD_TILE)
+    entry = result["data"]["results"][0]
+    assert entry["ok"] is True, entry
+    assert events == ["sddraft", "stage", "delete t1", "delete s1", "delete p9", "upload"]
+    assert sorted(portal) == ["f1", "s2", "w1"]              # the feature layer, its definition and the web map stay
+    assert [r["id"] for r in entry["meta"]["replaced"]] == ["t1", "s1", "p9"]
+
+
+def test_publish_removes_nothing_when_the_new_layer_cannot_be_staged(monkeypatch):
+    result, events, portal = _run_publish_script(monkeypatch, _TILE_REQUEST, _OLD_TILE, fail_at="stage")
+    entry = result["data"]["results"][0]
+    assert entry["ok"] is False and "removed" not in entry
+    assert not [e for e in events if e.startswith("delete")] and len(portal) == len(_OLD_TILE)
+
+
+def test_publish_says_what_was_removed_when_the_upload_fails(monkeypatch):
+    result, events, portal = _run_publish_script(monkeypatch, _TILE_REQUEST, _OLD_TILE, fail_at="upload")
+    entry = result["data"]["results"][0]
+    assert entry["ok"] is False and [r["id"] for r in entry["removed"]] == ["t1", "s1", "p9"]
+    assert "already been removed" in entry["error"] and "t1" in entry["error"]
+
+
+def test_publish_never_lifts_delete_protection_and_never_replaces_without_the_box(monkeypatch):
+    vector = [{"id": "v1", "type": "Vector Tile Service", "keywords": ["Hosted Service"], "protected": True,
+               "forward": ["k1"]},
+              {"id": "k1", "type": "Vector Tile Package", "backs": ["v1"]}]
+    request = {"aprx": "x.aprx", "map": "Map", "layers": [{"name": "roads", "type": "VECTOR_TILE"}], "overwrite": True}
+    result, events, portal = _run_publish_script(monkeypatch, request, vector)
+    entry = result["data"]["results"][0]
+    assert entry["ok"] is False and "protected against deletion" in entry["error"]
+    assert events == [] and sorted(portal) == ["k1", "v1"]   # nothing removed, nothing published
+
+    result, events, portal = _run_publish_script(monkeypatch, dict(_TILE_REQUEST, overwrite=False), _OLD_TILE)
+    assert result["data"]["results"][0]["ok"] is True
+    assert events == ["sddraft", "stage", "upload"] and len(portal) == len(_OLD_TILE)

@@ -52,7 +52,8 @@ BUILD_OPTIONS = {
               "a layer name | a bookmark name | [xmin, ymin, xmax, ymax] in map units",
     "scale": "a fixed scale denominator, e.g. 25000; default is the next round scale that shows the extent",
     "name": "name of the layout; default is the title",
-    "overwrite": "true replaces a layout of the same name (use it when correcting a layout you just made)",
+    "overwrite": "true replaces the layout of the same name if pro_layout made it (use it when correcting a "
+                 "layout you just made); a layout the user made is never replaced",
     "dpi": "export resolution; default 300 for pdf / svg / tif, 200 for png / jpg",
     "open_view": "false does not open the layout view in ArcGIS Pro",
 }

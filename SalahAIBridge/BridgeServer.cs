@@ -36,7 +36,7 @@ namespace SalahAIBridge
 
         /// <summary>The add-in's version (Config.daml), surfaced by <c>ping</c> so the client knows which
         /// commands exist.</summary>
-        public const string AddinVersion = "0.1.8";
+        public const string AddinVersion = "0.1.9";
 
         /// <summary>A command is a small JSON document; anything larger is not ours.</summary>
         private const long MaxBodyBytes = 8 * 1024 * 1024;

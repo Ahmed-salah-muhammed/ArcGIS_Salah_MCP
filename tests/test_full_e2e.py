@@ -198,6 +198,25 @@ def test_a_layout_is_built_exported_and_replaced_in_a_project(fc, tmp_path):
         assert again["ok"], (template, again)
         assert again["data"]["replaced_existing_layout"] is True and again["data"]["saved"] is True
     assert list(saved_layouts()) == ["Survey sites in Cairo, 2026"]            # replaced, not piled up
+    assert "Salah MCP layout" in saved_layouts()["Survey sites in Cairo, 2026"]  # the hidden mark is there
+
+    def hand_made():
+        aprx = arcpy.mp.ArcGISProject(project)
+        aprx.createLayout(297, 210, "MILLIMETER", "Field sheet")
+        aprx.save()
+
+    hand_made()                                     # a layout the USER made, with the name asked for
+    beside = layout.create_layout(project, "Field sheet", sources="Test data", preview=False,
+                                  options={"overwrite": True, "inset": False})
+    assert beside["ok"], beside
+    assert beside["data"]["layout"] == "Field sheet 2" and "replaced_existing_layout" not in beside["data"]
+    assert any("did not make it" in n for n in beside["data"]["notes"])
+    kept = saved_layouts()
+    assert "Field sheet" in kept and "Salah MCP layout" not in kept["Field sheet"]   # untouched
+    again = layout.create_layout(project, "Field sheet", sources="Test data", preview=False,
+                                 options={"overwrite": True, "inset": False, "name": "Field sheet 2"})
+    assert again["ok"] and again["data"]["replaced_existing_layout"] is True     # its own layout is replaced
+    assert sorted(saved_layouts()) == ["Field sheet", "Field sheet 2", "Survey sites in Cairo, 2026"]
     missing = layout.create_layout(project, "x", map_name="No such map", preview=False)
     assert missing["ok"] is False and missing["code"] == "bad_layout_spec" and "Sites" in missing["error"]
 

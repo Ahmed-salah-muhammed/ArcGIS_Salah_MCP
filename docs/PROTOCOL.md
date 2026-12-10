@@ -55,7 +55,7 @@ thread awaits that task, then serializes the result.
 | `list_layers` | `{ map? }` | `{ map, layers: [{name, type, visible, path?}] }` |
 | `zoom_to` | `{ layer, selection?, map? }` | `{ layer, map, extent }` |
 | `query` | `{ layer, where?, fields?, limit?, map? }` | `{ map, fields, rows[], returned }` |
-| `run_gp` | `{ tool, args[], env{} }` (`kwargs` is read as `env`) | `{ tool, outputs[], messages[], via, steps[] }` (outputs added to active map) |
+| `run_gp` | `{ tool, args[], env{}, layers?[], map? }` (`kwargs` is read as `env`) | `{ tool, outputs[], messages[], via, steps[], layers? }` (outputs added to active map) |
 | `add_layer` | `{ path, map? }` | `{ added, type, map }` |
 | `export_layout` | `{ layout, out_path, dpi? }` | `{ output, format, dpi, bytes }` |
 | `add_toolbox` | `{ path }` | `{ path, registered, already_registered, steps[] }` |
@@ -76,6 +76,9 @@ thread awaits that task, then serializes the result.
 - **A layer is named by its name or by its path** (`Group/Layer`, as `list_layers` gives it for a layer in a
   group or a repeated name). Two layers of the same name are refused with their paths; a command never acts on
   "the first layer called that" (an edit or a delete would land on whichever is higher in the Contents pane).
+  A path that starts with `/` is matched exactly, from the top of the Contents pane (0.1.9): `/roads` is the
+  top-level layer and nothing inside a group. Without it, a top-level layer that shares its name with one in a
+  group could not be addressed at all, because its path is its name; the refusal now lists the paths that way.
 - **`run_gp`** — builds the arguments with `Geoprocessing.MakeValueArray` inside `QueuedTask.Run` and starts
   `Geoprocessing.ExecuteToolAsync(tool, values, env, flags: ...)` on the UI dispatcher. Until add-in 0.1.7 the
   call bound to the overload that takes a `CancelableProgressor`, with null, and threw NullReferenceException
@@ -85,6 +88,12 @@ thread awaits that task, then serializes the result.
   that is a JSON array is a multivalue parameter (0.1.8; it used to arrive as the text `["A","B"]`). `env` are
   geoprocessing environments, not named parameters. A call that could not be STARTED is tried the next way;
   once the tool is running its failure is final, so a tool is never run twice. Verified live.
+  `layers` (0.1.9) lists the positions in `args` that name a layer of `map` (default: the active map). Each is
+  looked up like every other command does it (a shared name is refused before anything runs, a path picks one)
+  and the Layer itself goes to `MakeValueArray`: geoprocessing given a NAME takes the first layer of that name
+  in the active map, so `live_edit` add_field / calculate could change a layer nobody chose. The reply's
+  `layers` says which layer and map were used. The Python client sends `layers` only to 0.1.9+ (`ping`'s
+  `addin_version`); with an older add-in it makes the same refusal itself.
 - **`selection`** (0.1.7) — `get` reads `Map.GetSelection()`; with `layer` it also returns that layer's
   selected rows (only the `fields` asked for). `select` is `FeatureLayer.Select(where, method)` with `method`
   new | add | remove | and. `clear` clears one layer or the whole map. It changes no data.

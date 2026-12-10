@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Text.Json;
 using System.Threading.Tasks;
@@ -11,11 +12,15 @@ using ArcGIS.Desktop.Framework.Threading.Tasks;
 namespace SalahAIBridge.Commands
 {
     /// <summary>
-    /// <c>run_gp</c> — params <c>{ tool, args[], env{} }</c> →
-    /// <c>{ tool, outputs[], messages[], via, steps[] }</c>. Runs a geoprocessing tool in the open session and
-    /// adds its output to the active map. <c>args</c> are the tool's parameters in order (a list is a
-    /// multivalue parameter). <c>env</c> are GP environment overrides
+    /// <c>run_gp</c> — params <c>{ tool, args[], env{}, layers?[], map? }</c> →
+    /// <c>{ tool, outputs[], messages[], via, steps[], layers? }</c>. Runs a geoprocessing tool in the open
+    /// session and adds its output to the active map. <c>args</c> are the tool's parameters in order (a list is
+    /// a multivalue parameter). <c>env</c> are GP environment overrides
     /// (e.g. <c>{"outputCoordinateSystem": "..."}</c>); older clients send them as <c>kwargs</c>.
+    /// <c>layers</c> (0.1.9) lists the positions of <c>args</c> that name a layer of <c>map</c> (default: the
+    /// active map). Each is looked up like every other command does (a shared name is refused, a path picks
+    /// one) and the Layer itself is passed, so geoprocessing cannot take another layer of that name, and a
+    /// layer's selection and definition query apply.
     ///
     /// The first version called <c>Geoprocessing.MakeValueArray</c> and <c>ExecuteToolAsync</c> straight
     /// from the HttpListener callback (a plain worker thread, neither the UI thread nor the MCT). In a
@@ -41,6 +46,31 @@ namespace SalahAIBridge.Commands
                 var d = new Dictionary<string, object> { ["step"] = name, ["ok"] = ok };
                 if (detail != null) d["detail"] = detail;
                 steps.Add(d);
+            }
+
+            var layerArgs = ParamUtil.GetObjectArray(@params, "layers")
+                .Select(o => Convert.ToInt32(o, CultureInfo.InvariantCulture)).Distinct().ToList();
+            var resolved = new List<Dictionary<string, object>>();
+            if (layerArgs.Count > 0)
+            {
+                string mapName = ParamUtil.GetString(@params, "map");
+                // On the MCT, before anything runs: a name two layers share is refused here (nothing is changed)
+                await QueuedTask.Run(() =>
+                {
+                    var map = MapUtil.ResolveMap(mapName);
+                    foreach (int i in layerArgs)
+                    {
+                        if (i < 0 || i >= args.Length || args[i] is not string layerName || string.IsNullOrWhiteSpace(layerName))
+                            throw new ArgumentException($"run_gp: 'layers' names argument {i}, which is not a layer name.");
+                        var layer = MapUtil.FindLayer(map, layerName);
+                        args[i] = layer;
+                        resolved.Add(new Dictionary<string, object>
+                        {
+                            ["argument"] = i, ["layer"] = "/" + MapUtil.PathOf(layer), ["map"] = map.Name,
+                        });
+                    }
+                });
+                Step("layers resolved on the MCT", true, string.Join(", ", resolved.Select(r => r["layer"])));
             }
 
             IReadOnlyList<string> valueArray;
@@ -130,7 +160,7 @@ namespace SalahAIBridge.Commands
                     $"GP tool '{tool}' failed: {(string.IsNullOrWhiteSpace(errors) ? "see Pro history" : errors)}");
             }
 
-            return new Dictionary<string, object>
+            var reply = new Dictionary<string, object>
             {
                 ["tool"] = tool,
                 ["outputs"] = result.Values?.ToList() ?? new List<string>(),
@@ -141,6 +171,8 @@ namespace SalahAIBridge.Commands
                 ["via"] = via,
                 ["steps"] = steps,
             };
+            if (resolved.Count > 0) reply["layers"] = resolved;
+            return reply;
         }
 
         private static string Describe(Exception ex)

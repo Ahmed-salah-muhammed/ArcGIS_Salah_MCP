@@ -273,7 +273,7 @@ set PYTHONPATH=src
 python -m pytest tests\test_core.py
 ```
 
-205 tests that need no ArcGIS install. The end-to-end tests run against a real ArcGIS Pro; see
+213 tests that need no ArcGIS install. The end-to-end tests run against a real ArcGIS Pro; see
 [Development](docs/DEVELOPMENT.md).
 
 ## About

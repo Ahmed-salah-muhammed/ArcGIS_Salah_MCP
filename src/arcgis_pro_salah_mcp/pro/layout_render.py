@@ -35,6 +35,36 @@ from . import layout_plan as plan
 
 MM_PER_PT = 0.3527777778
 _TAG = re.compile(r"<dyn\b[^>]*/>")
+# A hidden text element that says pro_layout made a layout: overwrite replaces only such a layout, never one the
+# user made by hand that happens to have the same name (it used to replace whatever carried the title).
+MARK = "Salah MCP layout"
+
+
+def markup_safe(text):
+    """Text that holds a dynamic-text tag is read by ArcGIS Pro as markup, so a bare '&' or '<' around the tag
+    (sources="Esri & OpenStreetMap") made it print the raw ``<dyn .../>`` instead of its value. Escape what is
+    outside the tags; text without a tag is left exactly as it is."""
+    if not text or not _TAG.search(text):
+        return text
+    out, pos = [], 0
+    for m in _TAG.finditer(text):
+        out.append(_escape(text[pos:m.start()]))
+        out.append(m.group())
+        pos = m.end()
+    out.append(_escape(text[pos:]))
+    return "".join(out)
+
+
+def _escape(part):
+    return part.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _made_here(layout) -> bool:
+    """True when pro_layout made ``layout`` (it carries the hidden ``MARK`` element)."""
+    try:
+        return any(e.name == MARK for e in layout.listElements("TEXT_ELEMENT", MARK))
+    except Exception:  # noqa: BLE001 - a layout that cannot be read is not replaced
+        return False
 _ANCHORS = {"tl": "TOP_LEFT_CORNER", "tc": "TOP_MID_POINT", "tr": "TOP_RIGHT_CORNER",
             "ml": "LEFT_MID_POINT", "mc": "CENTER_POINT", "mr": "RIGHT_MID_POINT",
             "bl": "BOTTOM_LEFT_CORNER", "bc": "BOTTOM_MID_POINT", "br": "BOTTOM_RIGHT_CORNER"}
@@ -140,6 +170,16 @@ class ArcpyCanvas:
         if kind == "credits":
             return '<dyn type="layout" property="serviceLayerCredits"/>'
         raise ValueError(kind)
+
+    def mark(self):
+        """Leave the hidden ``MARK`` element on the layout (off the page, not drawn, not exported)."""
+        try:
+            family, style = plan.FONTS["sans"]["regular"]
+            el = self.aprx.createTextElement(self.layout, self._pt(-60.0, -60.0), "POINT", "pro_layout", 4.0,
+                                             family, style, None, MARK)
+            el.visible = False
+        except Exception:  # noqa: BLE001 - without the mark the layout is only never replaced by overwrite
+            pass
 
     def finish(self):
         """Write every collected CIM edit with one ``setDefinition`` of the layout."""
@@ -283,6 +323,7 @@ class ArcpyCanvas:
         Returns (element, width mm, height mm, size used).
         """
         name = self._unique(name, "Text")
+        text = markup_safe(text)
         el = self.aprx.createTextElement(self.layout, self._pt(x, y), "POINT", text, float(size), family, style,
                                          None, name)
         rtl = plan.is_rtl(text)
@@ -356,6 +397,7 @@ class ArcpyCanvas:
                   leading=None):
         """Paragraph text wrapped by ArcGIS Pro inside ``box``: for text whose length is not known (credits)."""
         name = self._unique(name, "Paragraph")
+        text = markup_safe(text)
         el = self.aprx.createTextElement(self.layout, self._poly(box), "POLYGON", text, float(size), family, style,
                                          None, name)
 
@@ -864,7 +906,11 @@ def _pick_map(aprx, map_name, live=False):
 
 
 def _unique_name(aprx, wanted, overwrite):
-    """(name to create the layout under, the existing layout it will replace or None).
+    """(name to create the layout under, the existing layout it will replace or None, the name conflict or None).
+
+    ``overwrite`` replaces only a layout pro_layout made (``_made_here``). A layout of that name the user made
+    is kept, and the new one gets the next free name, as without ``overwrite``; the conflict
+    ``{"wanted", "kept"}`` goes into the facts so the answer says so.
 
     A layout is never replaced by deleting it first. ArcGIS Pro 3.8.1 CRASHED, every time (reproduced four
     times with a step log), when a layout whose view was open was deleted and a map frame was then created on
@@ -875,16 +921,16 @@ def _unique_name(aprx, wanted, overwrite):
     """
     existing = {lay.name: lay for lay in aprx.listLayouts()}
     if wanted not in existing:
-        return wanted, None
-    if overwrite:
+        return wanted, None, None
+    if overwrite and _made_here(existing[wanted]):
         temp, i = f"{wanted} (new)", 2
         while temp in existing:
             temp, i = f"{wanted} (new {i})", i + 1
-        return temp, existing[wanted]
+        return temp, existing[wanted], None
     i = 2
     while f"{wanted} {i}" in existing:
         i += 1
-    return f"{wanted} {i}", None
+    return f"{wanted} {i}", None, {"wanted": wanted, "kept": bool(overwrite)}
 
 
 def swap(aprx, layout, old, wanted, live=False):
@@ -1005,7 +1051,7 @@ def build(arcpy, aprx, spec, map_name=None, extent="auto", scale=None, name=None
         extent = renamed[extent]
     wanted = name or spec.get("title") or f"{map_.name} layout"
     wanted = re.sub(r"[\\/:*?\"<>|]", " ", str(wanted)).strip()[:80] or "Layout"
-    layout_name, replaced = _unique_name(aprx, wanted, overwrite)
+    layout_name, replaced, conflict = _unique_name(aprx, wanted, overwrite)
     orientation = spec["orientation"]
     W, H = plan.page_size(spec["page"], "landscape" if orientation == "auto" else orientation)
     layout = aprx.createLayout(W, H, "MILLIMETER", layout_name)
@@ -1019,11 +1065,14 @@ def build(arcpy, aprx, spec, map_name=None, extent="auto", scale=None, name=None
         if abs(layout.pageWidth - W) > 0.01 or abs(layout.pageHeight - H) > 0.01:
             layout.changePageSize(W, H, False)
     info = plan.compose(canvas, spec, W, H)
+    canvas.mark()
     canvas.finish()
     if replaced is not None:
         swap(aprx, layout, replaced, wanted, live)
     facts = dict(canvas.facts)
     facts["view_open"] = bool(replaced is not None and live)
+    if conflict:
+        facts["name_conflict"] = conflict
     facts.update(info)
     facts.update({"layout": layout.name, "map": map_.name, "orientation": orientation, "renamed_layers": renamed,
                   "tidied_class_labels": tidied, "elements": sorted(canvas._names),

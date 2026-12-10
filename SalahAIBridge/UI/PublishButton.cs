@@ -30,6 +30,10 @@ namespace SalahAIBridge
     /// for it (a re-publish as Vector Tile used to delete every item of that title, whatever its type); the
     /// item ids come back, are shown as links and prefill Create Web App; the publish can be cancelled; and
     /// names outside the machine's code page (Arabic) no longer break the first progress line.
+    /// 0.1.9: replacing a Tile / Vector Tile layer removes only the old layer of the SAME kind and its package
+    /// (never a hosted feature layer of that name), after the new one is staged, never an item protected against
+    /// deletion (0.1.8 lifted the protection and removed everything first), and a failure after the removal
+    /// says what was removed. The script is unit-tested with fakes (tests/test_core.py, test_publish_*).
     /// </summary>
     internal class PublishButton : ArcGIS.Desktop.Framework.Contracts.Button
     {
@@ -255,8 +259,10 @@ namespace SalahAIBridge
 
             var overwrite = Ui.Check("Replace items of the same name that I already own", false,
                 "Off: a layer whose name already exists in your content is not published, and the result says so.\n" +
-                "On: the existing hosted layer of that name is overwritten (Feature) or deleted and published again " +
-                "(Tile, Vector Tile). Edits made online to the old layer are lost.");
+                "On: a hosted feature layer of that name is overwritten, and edits made online to it are lost. For " +
+                "Tile and Vector Tile the old layer of the same kind, with its package, is removed once the new one " +
+                "is ready to upload. A feature layer, web map or app of that name is never removed for a tile layer, " +
+                "and nothing protected against deletion is touched.");
             overwrite.Margin = new Thickness(0, 8, 0, 0);
             panel.Children.Add(overwrite);
 
@@ -297,8 +303,9 @@ namespace SalahAIBridge
                     return;
                 }
                 if (overwrite.IsChecked == true && !Ui.Confirm(
-                        "Items of the same name that you already own will be replaced, and edits made online to " +
-                        "them are lost.\n\nReplace them?", Title))
+                        "Layers of the same name that you already own will be replaced: a hosted feature layer is " +
+                        "overwritten and its online edits are lost; an old tile or vector tile layer is removed just " +
+                        "before the new one is uploaded.\n\nReplace them?", Title))
                     return;
                 choice = new Choice
                 {
@@ -392,6 +399,8 @@ namespace SalahAIBridge
             if (m.TryGetProperty("features", out var f) && f.ValueKind == JsonValueKind.Number) parts.Add($"{f.GetInt64():N0} features");
             if (m.TryGetProperty("fields", out var fl) && fl.ValueKind == JsonValueKind.Number) parts.Add($"{fl.GetInt32()} fields");
             if (m.TryGetProperty("crs", out var c) && c.ValueKind == JsonValueKind.String) parts.Add(c.GetString());
+            if (m.TryGetProperty("replaced", out var rp) && rp.ValueKind == JsonValueKind.Array && rp.GetArrayLength() > 0)
+                parts.Add($"replaced {rp.GetArrayLength()} old item{(rp.GetArrayLength() == 1 ? "" : "s")}");
             if (m.TryGetProperty("title", out var t) && t.ValueKind == JsonValueKind.String) parts.Add(t.GetString());
             if (m.TryGetProperty("layers", out var ly) && ly.ValueKind == JsonValueKind.Number) parts.Add($"{ly.GetInt32()} layers");
             return string.Join(" · ", parts);
@@ -443,9 +452,11 @@ except Exception:
     _meta = None
 
 ITEM_ID = re.compile(r"\b[0-9a-f]{32}\b")
-# what a re-publish may remove: hosted layers and their packages, never a web map, an app or a document
-REPLACEABLE = {"Feature Service", "Vector Tile Service", "Map Service", "Service Definition",
-               "Vector Tile Package", "Tile Package"}
+# What a Tile / Vector Tile re-publish may remove, and only when the user ticked Replace: the hosted layer of the
+# SAME kind that this publish creates again, and the package or definition it was made from. Never a hosted
+# feature layer (the data and its online edits), a web map, an app or anything else that shares the title.
+RECREATES = {"TILE": ("Map Service", ("Service Definition", "Tile Package")),
+             "VECTOR_TILE": ("Vector Tile Service", ("Vector Tile Package",))}
 
 def _op_layer(service, title, url, stype, item_id=None):
     base = {"id": service, "title": title, "visibility": True}
@@ -491,26 +502,59 @@ def _mine(service, types=None):
     hits = gis.content.search('title:"%s" AND owner:%s' % (service, me), max_items=25)
     return [it for it in hits if it.title == service and (types is None or it.type in types)]
 
-def _delete_existing(service):
-    # Tile and vector tile drafts cannot overwrite, so the old hosted layer of that name is removed first.
-    # Only hosted layers and their packages: an item of another type that happens to share the title stays.
-    removed = []
-    for it in _mine(service, REPLACEABLE):
+def _replace_plan(service, kind):
+    # The items a re-publish of `service` as `kind` has to remove (tile drafts cannot overwrite). Nothing is
+    # removed here. An item protected against deletion stops this layer: lifting the owner's protection is not
+    # ours to do (an earlier version did, and removed the layers before the new one was even staged).
+    svc_type, source_types = RECREATES[kind]
+    me = _gis().users.me.username
+    plan = [it for it in _mine(service, (svc_type,)) if "Hosted Service" in (getattr(it, "typeKeywords", None) or [])]
+    for svc in list(plan):
         try:
-            it.protect(False)
+            sources = svc.related_items("Service2Data", "forward")
         except Exception:
-            pass
+            sources = []
+        for src in sources:
+            if src.type in source_types and getattr(src, "owner", None) == me and src.id not in [p.id for p in plan]:
+                plan.append(src)
+    # a package or definition of that title whose layer is gone is in the way too; one that still backs another
+    # layer (the definition a hosted feature layer of that name was published from) stays
+    for it in _mine(service, source_types):
+        if it.id in [p.id for p in plan]:
+            continue
         try:
-            if it.delete():
-                removed.append(it.type)
+            backs = it.related_items("Service2Data", "reverse")
         except Exception:
-            pass
-    return removed
+            continue
+        if not backs:
+            plan.append(it)
+    locked = [it for it in plan if getattr(it, "protected", False)]
+    if locked:
+        raise RuntimeError("%s is protected against deletion, so it was not replaced: nothing was removed or "
+                           "published. Turn its Delete Protection off in the portal to replace it." %
+                           ", ".join("'%s' (%s %s)" % (it.title, it.type, it.id) for it in locked))
+    return plan
+
+def _remove(plan, removed):
+    # Called once the new layer is ready to go. `removed` is the caller's list, so a failure halfway is reported
+    # with what had already gone.
+    for it in plan:
+        try:
+            done = it.delete()
+        except Exception as exc:
+            raise RuntimeError("the old %s '%s' (%s) could not be removed: %s" % (it.type, it.title, it.id, exc))
+        if not done:
+            raise RuntimeError("the old %s '%s' (%s) could not be removed" % (it.type, it.title, it.id))
+        removed.append({"id": it.id, "type": it.type})
 
 def _exists_hint(error, name):
-    # ERROR 001398 "Service name ... already exists": the user did not ask to replace it, so it was left alone.
+    # ERROR 001398 "Service name ... already exists"
     low = str(error).lower()
     if "already exist" in low or "001398" in low:
+        if overwrite:
+            return ("Something named '%s' that Replace does not remove is still in your content (Replace removes "
+                    "only an old layer of the same kind and its package, never a hosted feature layer or what it "
+                    "was published from). Rename the layer and publish again." % name)
         return ("A layer named '%s' is already in your content, so it was not published. Tick \"Replace items of "
                 "the same name that I already own\" to replace it, or rename the layer." % name)
     return str(error).strip()
@@ -532,6 +576,7 @@ tmp = tempfile.mkdtemp(prefix="salah_mcp_publish_")
 try:
     total = len(layer_specs)
     for i, (name, layer_type, occurrence) in enumerate(layer_specs, 1):
+        removed = []
         try:
             emit("[%d/%d] Reading '%s'..." % (i, total, name))
             same = [l for l in the_map.listLayers() if l.name == name and getattr(l, "isFeatureLayer", False)]
@@ -578,23 +623,24 @@ try:
             # overwriteExistingService is valid ONLY for Feature drafts. The attribute exists on the other
             # draft types too (so hasattr cannot tell them apart), but Publish rejects it for Tile / Vector
             # Tile with "check input parameters: 'overwriteExistingService'". Those are replaced by removing
-            # the old hosted layer first, and only when the user asked for it.
+            # the old layer of the same kind, only when the user asked for it, and only once the new one is
+            # ready: a failed staging must not leave the user with neither.
+            plan = []
             if layer_type == "FEATURE":
                 try:
                     draft.overwriteExistingService = overwrite
                 except Exception:
                     pass
             elif overwrite:
-                removed = _delete_existing(service)
-                if removed:
-                    meta["replaced"] = removed
+                plan = _replace_plan(service, layer_type)
 
             item_id = None
             if hasattr(draft, "exportToSDDraft"):
                 sddraft = os.path.join(tmp, service + ".sddraft")
                 sd = os.path.join(tmp, service + ".sd")
                 draft.exportToSDDraft(sddraft)
-                arcpy.server.StageService(sddraft, sd)
+                arcpy.server.StageService(sddraft, sd)       # on this machine: the portal is not touched yet
+                _remove(plan, removed)
                 emit("[%d/%d] Uploading '%s' to the portal..." % (i, total, name))
                 uploaded = arcpy.server.UploadServiceDefinition(sd, "My Hosted Services")
                 try:
@@ -605,16 +651,25 @@ try:
                 except Exception:
                     item_id = None
             else:
-                # Vector tile drafts have no exportToSDDraft: they publish in one step.
+                # Vector tile drafts have no exportToSDDraft: they publish in one step, so the old layer has to
+                # go right before it.
+                _remove(plan, removed)
                 emit("[%d/%d] Publishing '%s' as a vector tile layer..." % (i, total, name))
                 import arcpy.sharing
                 arcpy.sharing.Publish(draft)
+            if removed:
+                meta["replaced"] = removed
             published.append({"name": name, "service": service, "theme": theme_label, "type": layer_type,
                               "item_id": item_id, "index": len(results)})
             results.append({"layer": name, "ok": True, "meta": meta, "item_id": item_id,
                             "published_as": layer_type, "service": service})
         except Exception as e:
-            results.append({"layer": name, "ok": False, "error": _exists_hint(e, name)})
+            entry = {"layer": name, "ok": False, "error": _exists_hint(e, name)}
+            if removed:
+                entry["removed"] = removed
+                entry["error"] += (" The old layer of that name had already been removed (%s): publish again to put "
+                                   "a layer back." % ", ".join("%s %s" % (r["type"], r["id"]) for r in removed))
+            results.append(entry)
 
     if make_webmap and published:
         try:

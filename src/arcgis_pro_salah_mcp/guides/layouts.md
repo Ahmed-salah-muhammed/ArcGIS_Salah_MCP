@@ -17,7 +17,8 @@ pro_layout(title="Land use in East Cairo, 2026",
   looks now, the layout appears in the project and opens in a layout view. Nothing is saved; the user saves.
 - Any other `.aprx` path is built with ArcPy outside Pro and that project is saved.
 - The answer carries `notes` (what still looks unfinished) and a preview image. Look at the image, fix the
-  notes, and call again with `options={"overwrite": true}`.
+  notes, and call again with `options={"overwrite": true}`. Overwrite replaces only a layout pro_layout made;
+  a layout of that name the user made stays, the new one gets the next free name, and a note says so.
 
 ## Which template
 

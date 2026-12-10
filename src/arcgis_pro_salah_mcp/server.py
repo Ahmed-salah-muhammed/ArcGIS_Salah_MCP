@@ -839,12 +839,13 @@ def live_edit(action: str = "features", layer: str | None = None, adds: list[dic
               updates: list[dict] | None = None, deletes: list[int] | None = None, field: str | None = None,
               field_type: str = "TEXT", expression: str | None = None, save: bool = False, confirm: bool = False,
               map_name: str | None = None) -> dict:
-    """Edit a layer of the OPEN Pro map through Pro's own edit session, so it can stay in the Contents pane (pro_* tools run outside Pro and are locked out of it). features: adds [{"attributes": {...}, "geometry": {"x","y","wkid": 4326} or Esri JSON}], updates [{"object_id", "attributes", "geometry"}], deletes [object ids] in ONE undoable edit operation; unsaved unless save=true | add_field (field, field_type) | calculate (field, expression in Python, e.g. "!POP! / !AREA!"; confirm) | status (unsaved edits, undo stack) | undo | redo | save | discard. Deletes, calculate, save and discard need confirm=True (save/discard act on EVERY unsaved edit, the user's too). Refused in read-only mode. features/status/undo/save need add-in 0.1.7+."""
+    """Edit a layer of the OPEN Pro map through Pro's own edit session, so it can stay in the Contents pane (pro_* tools run outside Pro and are locked out of it). features: adds [{"attributes": {...}, "geometry": {"x","y","wkid": 4326} or Esri JSON}], updates [{"object_id", "attributes", "geometry"}], deletes [object ids] in ONE undoable edit operation; unsaved unless save=true | add_field (field, field_type) | calculate (field, expression in Python, e.g. "!POP! / !AREA!"; confirm; on the layer's selection when it has one) | status (unsaved edits, undo stack) | undo | redo | save | discard. layer = a name, or a path from the top of the Contents pane ("/Group/Layer") when two layers share a name: a shared name is refused, never guessed. map_name defaults to the active map. Deletes, calculate, save and discard need confirm=True (save/discard act on EVERY unsaved edit, the user's too). Refused in read-only mode. features/status/undo/save need add-in 0.1.7+; add_field/calculate in a map that is not the active one need 0.1.9+."""
     return _dispatch("live_edit", action, {
         "features": lambda: _need(layer=layer) or live.live_edit_features(layer, adds, updates, deletes, save, confirm, map_name),
-        "add_field": lambda: _need(layer=layer, field=field) or live.live_run_gp("management.AddField", [layer, field, field_type], None, True),
-        "calculate": lambda: _need(layer=layer, field=field, expression=expression) or live.live_run_gp(
-            "management.CalculateField", [layer, field, expression, "PYTHON3"], None, confirm),
+        "add_field": lambda: _need(layer=layer, field=field) or live.live_run_gp_on_layer(
+            "management.AddField", layer, [field, field_type], True, map_name),
+        "calculate": lambda: _need(layer=layer, field=field, expression=expression) or live.live_run_gp_on_layer(
+            "management.CalculateField", layer, [field, expression, "PYTHON3"], confirm, map_name),
         "status": lambda: live.live_edit_session("status", False, map_name),
         "undo": lambda: live.live_edit_session("undo", False, map_name),
         "redo": lambda: live.live_edit_session("redo", False, map_name),
@@ -1117,9 +1118,9 @@ def webapp_create(title: str, kind: str = "app", webmap_id: str | None = None,
 
 
 @mcp.tool()
-def webapp_github_pipeline(repo_name: str, token: str, deploy_mode: str = "upload") -> dict:
-    """Create a public GitHub repo, push the generated static web app, and (deploy_mode='live') enable GitHub Pages."""
-    return webapp_github.github_pipeline(repo_name, token, deploy_mode)
+def webapp_github_pipeline(repo_name: str, token: str, deploy_mode: str = "upload", overwrite: bool = False) -> dict:
+    """Create a public GitHub repo, push the generated static web app, and (deploy_mode='live') enable GitHub Pages. A repository of that name that already exists is not written to: the answer is code=repo_exists with the files that would be replaced; ask the user, then call again with overwrite=true."""
+    return webapp_github.github_pipeline(repo_name, token, deploy_mode, overwrite=overwrite)
 
 
 # =====================================================================

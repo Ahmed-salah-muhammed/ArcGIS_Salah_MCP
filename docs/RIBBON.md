@@ -61,8 +61,12 @@ with a summary, description and tags derived from the data.
 - **Create a web map of these layers in the folder**: its id is then filled in for you in Create Web App and
   Create Dashboard.
 - **Replace items of the same name that I already own**: off by default. When it is off, a layer whose name is
-  already in your content is not published and the result says so. When it is on, the existing hosted layer is
-  overwritten (Feature) or deleted and published again (Tile, Vector Tile), and edits made online to it are lost.
+  already in your content is not published and the result says so. When it is on, a hosted feature layer of
+  that name is overwritten, and edits made online to it are lost. For **Tile** and **Vector Tile** the old layer
+  of the same kind, with its package, is removed only once the new one is ready to upload (a tile layer is
+  staged on your machine first); a hosted feature layer, web map or app of that name is never removed, and an
+  item protected against deletion stops that layer instead of being unprotected. If the upload then fails, the
+  result says what had already been removed.
 - The project is saved first, because the layers are published from the saved project. Unsaved **edits** are not
   published; you are asked before going on.
 - The items are published **private**. Share them from the portal. A web app made from private items asks each
@@ -110,7 +114,9 @@ GitHub Pages. **The repository is public**, so the button is careful about what 
 - **Web app folder**: the folder Create Web App or Create Dashboard just wrote is offered. It must be a generated
   app (it has `index.html` and `config.js`); the dialog shows how many files will be pushed and refuses a folder
   that is plainly something else.
-- **Repository name**: an existing repository of yours with that name is reused.
+- **Repository name**: if a repository of yours already has that name, nothing is pushed until you answer a
+  question that says whether Salah MCP made it, which of its files would be replaced and, for a website, which
+  branch GitHub Pages would use. Its other files are never touched.
 - **GitHub personal access token**: used for this deployment only and not stored. The link opens GitHub's page
   for creating one. See [Deploy to GitHub](RIBBON.md#deploy-to-github) for the permissions.
 - **Upload the files only**, or **Upload and publish as a website (GitHub Pages)**.

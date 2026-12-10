@@ -61,7 +61,7 @@ dotnet build SalahAIBridge\SalahAIBridge.csproj -c Release -p:ArcGISFolder=none
 # and the PDB feeds the "where" of every bridge error. Scan a package for local paths before publishing it.
 # ArcGIS Pro MUST be closed before reinstalling, or the old add-in stays loaded.
 # Pro installs it to  …\Documents\ArcGIS\AddIns\ArcGISPro\{6f3a1c2e-…}\  — check the
-# version in Add-In Manager (Config.daml `version`, currently 0.1.8; `live_ping` returns `addin_version`) to confirm a reload.
+# version in Add-In Manager (Config.daml `version`, currently 0.1.9; `live_ping` returns `addin_version`) to confirm a reload.
 # The machine has ArcGIS Pro 3.8.1 since 2026-11-20 (arcpy.GetInstallInfo). The released 0.1.2-0.1.7 files were
 # rebuilt here on 2026-12-10 against the installed DLLs (HintPath): they reference Pro assemblies 13.8 and need
 # Pro 3.8+ although their Config.daml says desktopVersion 3.7, and they carry local build paths. 0.1.8 is the first
@@ -490,6 +490,14 @@ Built and looked at on ArcGIS Pro 3.8.1; every claim below was measured there.
   Mercator / degrees beyond 1:5M; north arrow left out beyond 1:15M; cards unoutlined.
 - **Preview image.** The tool returns `[envelope, Image]` when a preview was exported (mcp 1.28 makes
   TextContent + ImageContent for a function annotated `-> dict`); `pro_batch` keeps the envelope only.
+- **Fixed after the review of 2026-12-10** (each has a test): `overwrite` replaced ANY layout of that name, the
+  user's own included; now only a layout carrying the hidden text element `MARK` ("Salah MCP layout", off the
+  page, not visible) that `ArcpyCanvas.mark()` leaves, and a name conflict becomes a note (`name_conflict`). The
+  e2e test proves it with real ArcPy: a hand-made layout of that name is kept, the new one is "X 2". Class labels
+  took their decimals from the largest value, so rates printed '0.00 – 0.00' and were WRITTEN into the layer:
+  now the fewest decimals that move no bound by more than 1/20 of the narrowest class, else the labels stay.
+  Text holding a `<dyn/>` tag is markup to Pro, so an '&' in sources printed the raw tag: `markup_safe` escapes
+  `& < >` outside the tags of such text only (text without a tag is shown as written).
 - **Not seen**: the dialogs' light palette (Pro here runs the dark theme); a layout with a raster-only map;
   Pro 3.7 or earlier.
 
@@ -525,6 +533,39 @@ and the publish script run against the real portal with private `mcp_test_addin*
   is the one just generated; `pages_error` is reported.
 - `get_request` is now written by every ribbon action (it was dead: nothing ever called `AppRequest.Set`).
 - The four shell-outs all use stdin JSON + `SALAH_RESULT:` now, Publish included.
+
+## Add-in 0.1.9 — fixes from the review of 2026-12-10 (not released)
+A read-only multi-agent review of the 0.1.8 change found these; each is fixed with a test in `tests/test_core.py`.
+- **Publish, Replace ticked (Tile / Vector Tile)**: 0.1.8 lifted delete protection and removed every hosted layer,
+  package and definition of that title (a hosted FEATURE layer included) before the new layer was even staged.
+  Now `_replace_plan` picks only the old hosted layer of the same kind (`RECREATES`), its `Service2Data` sources,
+  and same-kind leftovers that back nothing; a protected item stops the layer; `_remove` runs after
+  `StageService` (Tile) or right before `arcpy.sharing.Publish` (Vector Tile, one step); a failure after the
+  removal lists what was removed. The embedded script is exec'd in the tests with fake arcpy / arcgis (its own
+  `__import__`, so it also runs with the real ones blocked). Not run against a portal.
+- **`live_edit` add_field / calculate** passed the bare layer NAME to run_gp: geoprocessing takes the first layer
+  of that name in the ACTIVE map, past the shared-name refusal and ignoring `map_name`. `run_gp` takes `layers`
+  (argument positions) + `map` and passes the Layer object; `live.ops.live_run_gp_on_layer` pings first and sends
+  `layers` only to 0.1.9+, refusing itself (`ambiguous`, `needs_addin`) for older add-ins.
+- **Layer paths**: a top-level layer that shared its name with one in a group could not be addressed (its path is
+  its name). `MapUtil.Match`: a leading '/' means "exactly this path from the top"; refusals list '/' paths.
+  `MapUtil.Match` is non-generic on purpose: generic closures with a `T : Layer` constraint tripped the runtime
+  reference check (stand-in `object` arguments), not Pro.
+- **Deploy** reused an existing repository of that name silently (a second app deployed under the default name
+  replaced the first site; any repository of the user could be overwritten). `github_pipeline` now answers
+  `repo_exists` (files that would be replaced, whether Salah MCP made it, its default branch) unless
+  `overwrite=true`; the dialog asks and runs again. Pushes and Pages use the repository's real name and default
+  branch (they assumed the typed name and `main`); `config.js` is required as the docs said. `_main` treats a
+  missing `overwrite` as true, because add-in 0.1.8's dialog told the user an existing repository is reused.
+- Verified live on Pro 3.8.1 (throwaway project): bridge checks 25/25; run_gp `layers` refuses a shared name with
+  '/' paths and passes the Layer of the active AND of another map; `live_edit` add_field + calculate through the
+  server in a non-active map (value read back, field removed); '/districts' addresses a layer; the Publish and
+  Deploy dialogs open. Not seen live: the Deploy question and the Publish replace path (no throwaway GitHub
+  repository or portal tile layer was made for them).
+- Observed, not ours: after `run_gp` Merge (of two scratch.gdb feature classes) EVERY later AddField in that Pro
+  session failed with ERROR 000464 on an unrelated city.gdb layer - by name, by Layer object and by dataset path
+  alike; queries, add_layer, CopyFeatures before it left no lock. Cause unknown (Pro's Merge). Run a live check
+  that changes schema BEFORE any Merge, or in its own session.
 
 ## Enterprise geodatabase — verified facts
 Tested on ArcGIS Pro 3.7 against SQL Server Express (throwaway geodatabases created by
@@ -649,7 +690,7 @@ if you keep Pro somewhere non-standard.
 
 ## Tests
 `tests/test_core.py` must stay backend-free and green with **no ArcGIS installed**
-(205 tests; they also pass with `arcgis`/`arcpy` blocked from import). It covers the envelope/guard behavior, graceful ArcPy- and
+(213 tests; they also pass with `arcgis`/`arcpy` blocked from import). It covers the envelope/guard behavior, graceful ArcPy- and
 bridge-absent degradation, the `live/policy.py` rails, `pro/metadata.py` theme
 inference, both webapp generators, the cache (including the gdb-lock-file case
 and the TTL), pipeline placeholder substitution, the `.pyt` and `.atbx`

@@ -103,7 +103,7 @@ Ask for "a layout" and the assistant calls `pro_layout`; it does not write layou
   once; you save), otherwise in the `.aprx` on disk.
 - The answer lists what still looks unfinished (a title that says "Map of", dataset names in the legend, no
   sources, a legend that had to be shrunk) and carries a preview image, so the assistant can correct it and call
-  again with `overwrite`.
+  again with `overwrite`. Overwrite replaces only a layout `pro_layout` made, never one you made by hand.
 
 The design numbers come from Esri's own layout templates in ArcGIS Pro and from published cartographic guidance;
 the playbook `pro_server(action="guide", topic="layouts")` lists the rules and the sources.
@@ -145,7 +145,9 @@ update / delete features in one undoable Pro edit operation, add_field, calculat
 status / undo / redo / save / discard), `live_run_gp` (confirm; add-in 0.1.7+),
 `live_export_layout`, `live_get_request` (what you queued from the ribbon), **`live_add_to_project`** (a `.sde`
 / `.gdb` into the open project's Databases — add-in 0.1.5+; an `.atbx` / `.tbx` / `.pyt` into its Toolboxes —
-add-in 0.1.4+, verified on Pro 3.7). The selection, `live_layer` and `live_edit` need add-in **0.1.7**; all of
+add-in 0.1.4+, verified on Pro 3.7). `live_edit` add_field / calculate act on exactly the layer named, in
+`map_name`: a name two layers share is refused (name one by its path, `/Group/Layer`); a map other than the
+active one needs add-in 0.1.9. The selection, `live_layer` and `live_edit` need add-in **0.1.7**; all of
 them were run against a live ArcGIS Pro 3.8.1, and again with add-in 0.1.8.
 
 **A layer in the Contents pane is no longer a problem for `pro_*` tools.** They run outside Pro, so a layer of
@@ -203,4 +205,5 @@ then applies the filter and visible fields itself; if anything fails it returns 
 ## WebApp (`webapp_*`)
 
 `webapp_create` (`kind=app` — map + widgets; `kind=dashboard` — live indicators, category breakdown and a
-features-in-view list), `webapp_github_pipeline` (deploy to GitHub + Pages).
+features-in-view list), `webapp_github_pipeline` (deploy to GitHub + Pages; a repository that already exists
+answers `repo_exists` with the files that would be replaced, and is written to only with `overwrite=true`).

@@ -201,9 +201,15 @@ def scale_bar_plan(map_scale: float, target_mm: float, units: str = "metric") ->
 def tidy_range_labels(labels: list[str]) -> list[str] | None:
     """ArcGIS Pro's default class labels ('4430.000000 - 5790.000000') as a person would write them.
 
-    Returns None when the labels are not the untouched defaults, so labels somebody wrote are kept. Each
-    class starts one display unit above the end of the one before ('4,430 – 5,790', '5,791 – 8,300'):
-    ranges that share an endpoint leave the reader guessing which class a boundary value is in.
+    Returns None when the labels are not the untouched defaults (Pro writes every bound with the same number of
+    decimals, six unless somebody changed it), so labels somebody wrote are kept, and when the classes cannot
+    be printed apart: the labels are then left as they are. Each class starts one display unit above the end of
+    the one before ('4,430 – 5,790', '5,791 – 8,300'): ranges that share an endpoint leave the reader guessing
+    which class a boundary value is in.
+
+    The number of decimals is the fewest that move no bound by more than a twentieth of the narrowest class
+    (six at most). It used to follow the size of the largest value alone, so rates below about 0.05 came out as
+    '0.00 – 0.00' on every class, and those labels were written into the user's layer (found in review).
     """
     pairs = []
     for label in labels:
@@ -211,26 +217,37 @@ def tidy_range_labels(labels: list[str]) -> list[str] | None:
         if not m:
             return None
         pairs.append((m.group(1), m.group(2)))
-    if not pairs or not any("." in a and len(a.split(".")[1]) >= 3 for pair in pairs for a in pair):
+    if not pairs:
         return None
-    lows = [float(a.replace(",", "")) for a, _ in pairs]
-    highs = [float(b.replace(",", "")) for _, b in pairs]
-    values = [lows[0]] + highs
-    top = max(abs(v) for v in values)
-    whole = all(abs(v - round(v)) < 1e-4 for v in values)
-    decimals = 0 if (whole or top >= 100) else (1 if top >= 10 else 2)
-    step = 10 ** -decimals
+    places = {len(v.split(".")[1]) if "." in v else 0 for pair in pairs for v in pair}
+    if len(places) != 1 or places.pop() < 3:
+        return None
+    bounds = [float(pairs[0][0].replace(",", ""))] + [float(b.replace(",", "")) for _, b in pairs]
+    widths = [b - a for a, b in zip(bounds, bounds[1:])]
+    if min(widths) <= 0:
+        return None                               # not classes in ascending order: nothing to tidy
+    for decimals in range(7):
+        if max(abs(v - round(v, decimals)) for v in bounds) > 0.05 * min(widths):
+            continue
+        out = _range_labels(bounds, decimals)
+        if out:
+            return out
+    return None
 
-    def fmt(v):
-        return f"{v:,.{decimals}f}"
 
+def _range_labels(bounds: list[float], decimals: int) -> list[str] | None:
+    """'low – high' per class at ``decimals``, or None when two classes would print the same bounds."""
+    step = 10.0 ** -decimals
+    shown = [round(v, decimals) for v in bounds]
+    if any(b <= a for a, b in zip(shown, shown[1:])):
+        return None
     out = []
-    for i, high in enumerate(highs):
-        low = lows[0] if i == 0 else round(highs[i - 1], decimals) + step
-        if low > round(high, decimals):
-            low = round(high, decimals)
-        out.append(f"{fmt(low)} – {fmt(high)}")
-    return out
+    for i in range(1, len(shown)):
+        low = shown[0] if i == 1 else round(shown[i - 1] + step, decimals)
+        if low > shown[i]:
+            return None                           # a class narrower than one display unit
+        out.append(f"{low:,.{decimals}f} – {shown[i]:,.{decimals}f}")
+    return out if len(set(out)) == len(out) else None
 
 
 def best_safe_rect(frame, covers, aspect: float, gap: float = 3.0):
@@ -960,4 +977,14 @@ def review(spec: dict, facts: dict) -> list[str]:
         notes.append("The title was too long for its place and was set smaller: shorten it.")
     if facts.get("operational_layers", 1) == 0:
         notes.append("The map has no visible data layers, only a basemap.")
+    conflict = facts.get("name_conflict")
+    if conflict:
+        wanted, made = conflict.get("wanted"), facts.get("layout")
+        if conflict.get("kept"):
+            notes.append(f"A layout named '{wanted}' is already in the project and pro_layout did not make it, so "
+                         f"overwrite left it alone: this one is '{made}'. Rename or delete that layout in ArcGIS "
+                         "Pro first if this one should take its name.")
+        else:
+            notes.append(f"A layout named '{wanted}' is already in the project, so this one is '{made}'. "
+                         "options.overwrite=true replaces the layout of that name instead, if pro_layout made it.")
     return notes

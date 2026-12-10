@@ -10,7 +10,7 @@ The core tests run without any ArcGIS install:
 PYTHONPATH=src python -m pytest tests/test_core.py
 ```
 
-205 tests covering the result envelope/guard behaviour, graceful ArcPy- and
+213 tests covering the result envelope/guard behaviour, graceful ArcPy- and
 bridge-absent degradation, the metadata inference, the schema cache, pipeline
 placeholder substitution, the `.pyt` and `.atbx` generators, toolset gating, the
 argument validation that deliberately runs *before* any backend import, `pro_batch`

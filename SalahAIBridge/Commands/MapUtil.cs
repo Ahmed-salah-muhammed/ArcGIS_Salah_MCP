@@ -62,22 +62,40 @@ namespace SalahAIBridge.Commands
         }
 
         /// <summary>
-        /// The layer called <paramref name="name"/> (or addressed by its "Group/Layer" path). Two layers of the
-        /// same name are refused instead of silently taking the first: an edit or a delete would otherwise land
-        /// on whichever comes first in the Contents pane.
+        /// The layers <paramref name="name"/> addresses: a layer name; a "Group/Layer" path when no layer has
+        /// that name; EXACTLY that path when it starts with '/' ("/roads" is the top-level roads and nothing
+        /// inside a group - without the slash a top-level layer that shares its name with one in a group could
+        /// not be addressed at all, because its path is its name).
+        /// </summary>
+        public static List<Layer> Match(IEnumerable<Layer> layers, string name)
+        {
+            string wanted = (name ?? "").Trim().Replace('\\', '/');
+            var all = layers.ToList();
+            if (wanted.StartsWith("/"))
+                return all.Where(l => string.Equals(PathOf(l), wanted.TrimStart('/'), StringComparison.OrdinalIgnoreCase)).ToList();
+            var hits = all.Where(l => string.Equals(l.Name, wanted, StringComparison.OrdinalIgnoreCase)).ToList();
+            return hits.Count > 0 ? hits
+                : all.Where(l => string.Equals(PathOf(l), wanted, StringComparison.OrdinalIgnoreCase)).ToList();
+        }
+
+        /// <summary>The refusal for a name more than one layer answers to: it lists the paths that do work.</summary>
+        public static InvalidOperationException Ambiguous(Map map, string name, IReadOnlyCollection<Layer> hits) =>
+            new($"{hits.Count} layers are named '{name}' in map '{map.Name}'. Say which one by its path from the top " +
+                "of the Contents pane: " + string.Join(" | ", hits.Select(l => "/" + PathOf(l))) +
+                ". (If the paths are the same too, rename one of the layers.)");
+
+        /// <summary>
+        /// The layer called <paramref name="name"/> (or addressed by its path, see <see cref="Match"/>). Two
+        /// layers of the same name are refused instead of silently taking the first: an edit or a delete would
+        /// otherwise land on whichever comes first in the Contents pane.
         /// </summary>
         public static Layer FindLayer(Map map, string name)
         {
-            var all = map.GetLayersAsFlattenedList();
-            var hits = all.Where(l => string.Equals(l.Name, name, StringComparison.OrdinalIgnoreCase)).ToList();
-            if (hits.Count == 0)
-                hits = all.Where(l => string.Equals(PathOf(l), name.Replace('\\', '/'), StringComparison.OrdinalIgnoreCase)).ToList();
+            var hits = Match(map.GetLayersAsFlattenedList(), name);
             if (hits.Count == 0)
                 throw new InvalidOperationException($"Layer '{name}' not found in map '{map.Name}'.");
             if (hits.Count > 1)
-                throw new InvalidOperationException(
-                    $"{hits.Count} layers are named '{name}' in map '{map.Name}'. Say which one by its path: " +
-                    string.Join(" | ", hits.Select(PathOf)) + ". (If the paths are the same too, rename one of the layers.)");
+                throw Ambiguous(map, name, hits);
             return hits[0];
         }
 
