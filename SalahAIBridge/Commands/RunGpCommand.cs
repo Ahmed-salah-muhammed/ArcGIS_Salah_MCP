@@ -11,10 +11,11 @@ using ArcGIS.Desktop.Framework.Threading.Tasks;
 namespace SalahAIBridge.Commands
 {
     /// <summary>
-    /// <c>run_gp</c> — params <c>{ tool, args[], kwargs{} }</c> →
-    /// <c>{ tool, outputs[], via, steps[] }</c>. Runs a geoprocessing tool in the open session and adds
-    /// its output to the active map. <c>kwargs</c> are GP environment overrides
-    /// (e.g. <c>{"outputCoordinateSystem": "..."}</c>).
+    /// <c>run_gp</c> — params <c>{ tool, args[], env{} }</c> →
+    /// <c>{ tool, outputs[], messages[], via, steps[] }</c>. Runs a geoprocessing tool in the open session and
+    /// adds its output to the active map. <c>args</c> are the tool's parameters in order (a list is a
+    /// multivalue parameter). <c>env</c> are GP environment overrides
+    /// (e.g. <c>{"outputCoordinateSystem": "..."}</c>); older clients send them as <c>kwargs</c>.
     ///
     /// The first version called <c>Geoprocessing.MakeValueArray</c> and <c>ExecuteToolAsync</c> straight
     /// from the HttpListener callback (a plain worker thread, neither the UI thread nor the MCT). In a
@@ -32,7 +33,7 @@ namespace SalahAIBridge.Commands
             string tool = ParamUtil.GetString(@params, "tool")
                 ?? throw new ArgumentException("run_gp requires 'tool'.");
             object[] args = ParamUtil.GetObjectArray(@params, "args");
-            var environments = ParamUtil.GetStringMap(@params, "kwargs").ToList();
+            var environments = ParamUtil.GetStringMap(@params, "env", "kwargs").ToList();
 
             var steps = new List<Dictionary<string, object>>();
             void Step(string name, bool ok, string detail = null)
@@ -76,22 +77,43 @@ namespace SalahAIBridge.Commands
             string via = null;
             foreach (var (label, run) in attempts)
             {
+                // Only a call that could not be STARTED is tried another way. Once the tool is running, an
+                // exception is the tool's own: running it again would repeat its work (Append twice,
+                // CalculateField !F! + 1 twice).
+                Task<IGPResult> running;
                 try
                 {
                     var started = FrameworkApplication.Current.Dispatcher.InvokeAsync(run);
-                    var running = await started.Task;
-                    result = await running;
-                    if (result == null)
-                        throw new InvalidOperationException("ExecuteToolAsync returned no result.");
-                    Step(label, true);
-                    via = label;
-                    break;
+                    running = await started.Task;
+                    if (running == null)
+                        throw new InvalidOperationException("ExecuteToolAsync returned no task.");
                 }
                 catch (Exception ex)
                 {
                     Step(label, false, Describe(ex));
-                    result = null;
+                    continue;
                 }
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                try
+                {
+                    result = await running;
+                }
+                catch (Exception ex)
+                {
+                    Step(label, false, Describe(ex));
+                    // 0.1.6's wrong overload failed at once, before any tool code ran: that is still retried.
+                    if (watch.ElapsedMilliseconds < 1500 && ex is NullReferenceException)
+                        continue;
+                    throw new InvalidOperationException("run_gp: '" + tool + "' stopped with " + Describe(ex));
+                }
+                if (result == null)
+                {
+                    Step(label, false, "ExecuteToolAsync returned no result.");
+                    continue;
+                }
+                Step(label, true);
+                via = label;
+                break;
             }
 
             if (result == null)
@@ -112,6 +134,10 @@ namespace SalahAIBridge.Commands
             {
                 ["tool"] = tool,
                 ["outputs"] = result.Values?.ToList() ?? new List<string>(),
+                // warnings are worth reading even when the tool succeeded (the last few lines are enough)
+                ["messages"] = (result.Messages ?? Enumerable.Empty<IGPMessage>())
+                    .Where(m => m.Type == GPMessageType.Warning || m.Type == GPMessageType.Error)
+                    .Select(m => m.Text).Take(10).ToList(),
                 ["via"] = via,
                 ["steps"] = steps,
             };

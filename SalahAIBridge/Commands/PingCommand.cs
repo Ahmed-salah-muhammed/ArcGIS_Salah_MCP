@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
@@ -13,14 +14,29 @@ namespace SalahAIBridge.Commands
 {
     /// <summary>
     /// <c>ping</c> — cheap health + context read of the open session: the project
-    /// name/path, its maps and layouts, and the active view. Safe to call often.
-    /// All Pro-SDK reads run on the Main CIM Thread.
+    /// name/path, its maps and layouts, and what is in front. Safe to call often.
+    ///
+    /// It always answers. While ArcGIS Pro is busy on its main CIM thread (a long tool, a dialog such as
+    /// "trust the code source") the project cannot be read; after 8 s the reply is
+    /// <c>{ busy: true, ... }</c> instead of a client-side timeout that looks like "Pro is not running".
+    /// The active pane's caption is read on the UI thread: reading the panes from the MCT hung Pro once.
     /// </summary>
     public sealed class PingCommand : ICommand
     {
-        public Task<object> ExecuteAsync(JsonElement @params)
+        private static readonly TimeSpan BusyAfter = TimeSpan.FromSeconds(8);
+
+        public async Task<object> ExecuteAsync(JsonElement @params)
         {
-            return QueuedTask.Run<object>(() =>
+            string activePane = null;
+            try
+            {
+                activePane = await FrameworkApplication.Current.Dispatcher
+                    .InvokeAsync(() => FrameworkApplication.Panes.ActivePane?.Caption)
+                    .Task.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch { /* the UI thread is blocked by a dialog: answer without it */ }
+
+            var read = QueuedTask.Run(() =>
             {
                 var project = Project.Current;
 
@@ -34,10 +50,8 @@ namespace SalahAIBridge.Commands
                     .Select(l => l.Name)
                     .ToList() ?? new List<string>();
 
-                // Prefer the active map view's map name; fall back to the active
-                // pane's caption (e.g. when a layout view is in front).
-                string activeView = MapUtil.ActiveView()?.Map?.Name
-                                    ?? FrameworkApplication.Panes.ActivePane?.Caption;
+                string activeMap = MapUtil.ActiveView()?.Map?.Name;
+                string activeLayout = LayoutView.Active?.Layout?.Name;
 
                 return new Dictionary<string, object>
                 {
@@ -47,9 +61,28 @@ namespace SalahAIBridge.Commands
                     ["project_path"] = project?.Path,
                     ["maps"] = maps,
                     ["layouts"] = layouts,
-                    ["active_view"] = activeView,
+                    // the map of the active view, else whatever pane is in front (a layout, a table ...)
+                    ["active_view"] = activeMap ?? activePane,
+                    ["active_map"] = activeMap,
+                    ["active_layout"] = activeLayout,
+                    ["has_unsaved_edits"] = project?.HasEdits,
+                    ["busy"] = false,
+                    ["last_transport_error"] = BridgeServer.LastTransportError,
                 };
             });
+
+            if (await Task.WhenAny(read, Task.Delay(BusyAfter)) == read)
+                return await read;
+
+            return new Dictionary<string, object>
+            {
+                ["protocol_version"] = BridgeServer.ProtocolVersion,
+                ["addin_version"] = BridgeServer.AddinVersion,
+                ["busy"] = true,
+                ["active_view"] = activePane,
+                ["note"] = "ArcGIS Pro is running but busy: a long operation, or a dialog waiting for an answer. " +
+                           "The project could not be read; try again when it is done.",
+            };
         }
     }
 }

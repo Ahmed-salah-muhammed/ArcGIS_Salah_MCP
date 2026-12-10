@@ -13,6 +13,7 @@ testable with no backend.
 """
 from __future__ import annotations
 
+import html
 import json
 from importlib import resources
 from pathlib import Path
@@ -40,6 +41,7 @@ def create_dashboard(
     description: str | None = None,
     category_field: str | None = None,
     value_fields: list[str] | None = None,
+    portal_url: str | None = None,
 ) -> dict:
     """Generate an interactive dashboard (map + live indicators + attribute list).
 
@@ -63,7 +65,7 @@ def create_dashboard(
         "kind": "dashboard",
         "title": title,
         "description": description or "",
-        "portalUrl": CONFIG.portal_url,
+        "portalUrl": (portal_url or CONFIG.portal_url).rstrip("/"),
         "webmapId": webmap_id,
         "layerItemIds": layer_item_ids or [],
         "basemap": basemap,
@@ -80,7 +82,7 @@ def create_dashboard(
     index_html = (
         _template_text("dashboard.html")
         .replace("__JS_SDK_VERSION__", CONFIG.js_sdk_version)
-        .replace("__APP_TITLE__", title)
+        .replace("__APP_TITLE__", html.escape(title))    # a title is text, not markup
     )
     (out / "index.html").write_text(index_html, encoding="utf-8")
     (out / "dashboard.js").write_text(_template_text("dashboard.js"), encoding="utf-8")
@@ -99,14 +101,14 @@ def _main() -> None:
     """stdin JSON runner for the 'Create Dashboard' ribbon button.
 
     Reads ``{"title","webmap_id","layer_item_ids","out_dir","basemap","widgets",
-    "description","category_field","value_fields"}`` from stdin and prints one
+    "description","category_field","value_fields","portal_url"}`` from stdin and prints one
     ``SALAH_RESULT:<envelope-json>`` line.
     """
     import json
     import sys
 
     try:
-        raw = sys.stdin.read().lstrip("﻿")  # tolerate a UTF-8 BOM on stdin
+        raw = sys.stdin.read().lstrip("\ufeff")  # tolerate a UTF-8 BOM on stdin
         payload = json.loads(raw) if raw.strip() else {}
     except Exception as exc:  # noqa: BLE001
         print("SALAH_RESULT:" + json.dumps(err(f"bad input: {exc}")), flush=True)
@@ -122,6 +124,7 @@ def _main() -> None:
         description=payload.get("description") or None,
         category_field=payload.get("category_field") or None,
         value_fields=payload.get("value_fields") or None,
+        portal_url=payload.get("portal_url") or None,
     )
     print("SALAH_RESULT:" + json.dumps(result), flush=True)
 

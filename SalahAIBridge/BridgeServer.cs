@@ -23,6 +23,11 @@ namespace SalahAIBridge
     /// Wire contract: docs/PROTOCOL.md. Every reply is the universal envelope
     /// <c>{"ok": true, "data": ...}</c> or <c>{"ok": false, "error": ...}</c>, so
     /// the agent sees one contract across all layers.
+    ///
+    /// No token does not mean "anything may call it": a web page open in the user's browser can also
+    /// reach 127.0.0.1. A request that carries an <c>Origin</c> header (every browser sends one on a
+    /// cross-site POST) or whose body is not declared as JSON is refused, so a page cannot post a
+    /// <c>run_gp</c> with a simple form or a no-cors fetch.
     /// </summary>
     public sealed class BridgeServer
     {
@@ -31,7 +36,17 @@ namespace SalahAIBridge
 
         /// <summary>The add-in's version (Config.daml), surfaced by <c>ping</c> so the client knows which
         /// commands exist.</summary>
-        public const string AddinVersion = "0.1.7";
+        public const string AddinVersion = "0.1.8";
+
+        /// <summary>A command is a small JSON document; anything larger is not ours.</summary>
+        private const long MaxBodyBytes = 8 * 1024 * 1024;
+
+        /// <summary>The last thing that went wrong in the transport itself (not in a command), with its time:
+        /// shown by <c>ping</c>, because nothing else can tell why a connection was dropped.</summary>
+        public static string LastTransportError { get; private set; }
+
+        private static void Note(string where, Exception ex) =>
+            LastTransportError = $"{DateTime.Now:HH:mm:ss} {where}: {ex.GetType().Name}: {ex.Message}";
 
         private readonly int _port;
         private readonly Dictionary<string, ICommand> _commands;
@@ -44,6 +59,8 @@ namespace SalahAIBridge
             // Payload keys are authored snake_case already — don't rename them.
             PropertyNamingPolicy = null,
             DefaultIgnoreCondition = JsonIgnoreCondition.Never,
+            // an empty layer has NaN in its extent: say so as JSON rather than fail to answer
+            NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals,
         };
 
         public BridgeServer(int port)
@@ -69,6 +86,8 @@ namespace SalahAIBridge
             };
         }
 
+        public int Port => _port;
+
         public bool IsListening => _listener?.IsListening == true;
 
         /// <summary>Bind the loopback prefix and start the accept loop.</summary>
@@ -83,7 +102,7 @@ namespace SalahAIBridge
             _listener.Start();
 
             _cts = new CancellationTokenSource();
-            _ = Task.Run(() => AcceptLoopAsync(_cts.Token));
+            _ = Task.Run(() => AcceptLoopAsync(_listener, _cts.Token));
         }
 
         /// <summary>Stop accepting and release the listener. Best effort.</summary>
@@ -95,19 +114,29 @@ namespace SalahAIBridge
             _listener = null;
         }
 
-        private async Task AcceptLoopAsync(CancellationToken ct)
+        private async Task AcceptLoopAsync(HttpListener listener, CancellationToken ct)
         {
-            while (!ct.IsCancellationRequested && _listener is { IsListening: true })
+            int failures = 0;
+            while (!ct.IsCancellationRequested && listener.IsListening)
             {
                 HttpListenerContext ctx;
                 try
                 {
-                    ctx = await _listener.GetContextAsync().ConfigureAwait(false);
+                    ctx = await listener.GetContextAsync().ConfigureAwait(false);
+                    failures = 0;
                 }
-                catch
+                catch (Exception) when (ct.IsCancellationRequested || !listener.IsListening)
                 {
-                    // Listener stopped/disposed -> leave the loop.
-                    break;
+                    break;                         // stopped on purpose
+                }
+                catch (Exception ex)
+                {
+                    // One bad connection must not end the loop while IsListening still says true
+                    // (the bridge would look alive and answer nothing). Give up only if it keeps failing.
+                    Note("accept", ex);
+                    if (++failures > 20) break;
+                    await Task.Delay(50).ConfigureAwait(false);
+                    continue;
                 }
 
                 // Fan out so one slow handler can't block accepting the next request.
@@ -120,6 +149,13 @@ namespace SalahAIBridge
             try
             {
                 var path = ctx.Request.Url?.AbsolutePath ?? "/";
+
+                // A browser page: not a client of ours (see the class comment).
+                if (!string.IsNullOrEmpty(ctx.Request.Headers["Origin"]))
+                {
+                    WriteJson(ctx, 403, Err("requests from a web page are not accepted"));
+                    return;
+                }
 
                 // --- GET /health : liveness -----------------------------------
                 if (ctx.Request.HttpMethod == "GET" &&
@@ -136,10 +172,24 @@ namespace SalahAIBridge
                     WriteJson(ctx, 404, Err("not found"));
                     return;
                 }
+                string contentType = ctx.Request.ContentType ?? "";
+                if (!contentType.StartsWith("application/json", StringComparison.OrdinalIgnoreCase))
+                {
+                    WriteJson(ctx, 415, Err("bad request: Content-Type must be application/json"));
+                    return;
+                }
+                if (ctx.Request.ContentLength64 > MaxBodyBytes)
+                {
+                    WriteJson(ctx, 413, Err("bad request: the command is larger than 8 MB"));
+                    return;
+                }
 
-                string body;
-                using (var reader = new StreamReader(ctx.Request.InputStream, Encoding.UTF8))
-                    body = await reader.ReadToEndAsync().ConfigureAwait(false);
+                string body = await ReadBodyAsync(ctx.Request).ConfigureAwait(false);
+                if (body == null)
+                {
+                    WriteJson(ctx, 413, Err("bad request: the command is larger than 8 MB"));
+                    return;
+                }
 
                 JsonElement root;
                 try
@@ -153,8 +203,14 @@ namespace SalahAIBridge
                     WriteJson(ctx, 400, Err($"bad request: {jx.Message}"));
                     return;
                 }
+                if (root.ValueKind != JsonValueKind.Object)
+                {
+                    WriteJson(ctx, 400, Err("bad request: the body must be a JSON object {\"command\": ..., \"params\": {...}}"));
+                    return;
+                }
 
-                string command = root.TryGetProperty("command", out var c) ? c.GetString() : null;
+                string command = root.TryGetProperty("command", out var c) && c.ValueKind == JsonValueKind.String
+                    ? c.GetString() : null;
                 if (string.IsNullOrWhiteSpace(command))
                 {
                     WriteJson(ctx, 400, Err("bad request: missing 'command'"));
@@ -165,7 +221,10 @@ namespace SalahAIBridge
 
                 if (!_commands.TryGetValue(command, out var handler))
                 {
-                    WriteJson(ctx, 200, Err($"unknown command '{command}'"));
+                    // An older add-in talking to a newer server: say which add-in this is and what it knows.
+                    WriteJson(ctx, 200, Err(
+                        $"unknown command '{command}' (SalahAIBridge {AddinVersion} knows: " +
+                        string.Join(", ", _commands.Keys.OrderBy(k => k)) + ")"));
                     return;
                 }
 
@@ -180,6 +239,7 @@ namespace SalahAIBridge
                     // error envelope, still HTTP 200 per the protocol. "where" carries the first
                     // stack frame: a bare "Object reference not set" from run_gp could not be
                     // located without it.
+                    while (hx is AggregateException agg && agg.InnerException != null) hx = agg.InnerException;
                     var err = Err(hx.Message, hx.GetType().Name);
                     string where = (hx.StackTrace ?? "").Split(new[] { '\n' }).Select(l => l.Trim())
                         .FirstOrDefault(l => l.StartsWith("at "));
@@ -189,9 +249,28 @@ namespace SalahAIBridge
             }
             catch (Exception ex)
             {
+                Note("request", ex);
                 try { WriteJson(ctx, 500, Err(ex.Message, ex.GetType().Name)); }
-                catch { /* client went away */ }
+                catch (Exception ex2)
+                {
+                    Note("reply", ex2);
+                    try { ctx.Response.Abort(); } catch { /* client went away */ }
+                }
             }
+        }
+
+        /// <summary>The request body as text, or null when it is larger than <see cref="MaxBodyBytes"/>.</summary>
+        private static async Task<string> ReadBodyAsync(HttpListenerRequest request)
+        {
+            using var buffer = new MemoryStream();
+            var chunk = new byte[81920];
+            int read;
+            while ((read = await request.InputStream.ReadAsync(chunk.AsMemory(0, chunk.Length)).ConfigureAwait(false)) > 0)
+            {
+                buffer.Write(chunk, 0, read);
+                if (buffer.Length > MaxBodyBytes) return null;
+            }
+            return Encoding.UTF8.GetString(buffer.GetBuffer(), 0, (int)buffer.Length).TrimStart((char)0xFEFF);
         }
 
         // --- envelope builders ---------------------------------------------------
@@ -212,8 +291,15 @@ namespace SalahAIBridge
             ctx.Response.StatusCode = status;
             ctx.Response.ContentType = "application/json; charset=utf-8";
             ctx.Response.ContentLength64 = bytes.Length;
-            using var os = ctx.Response.OutputStream;
-            os.Write(bytes, 0, bytes.Length);
+            try
+            {
+                using var os = ctx.Response.OutputStream;
+                os.Write(bytes, 0, bytes.Length);
+            }
+            finally
+            {
+                try { ctx.Response.Close(); } catch { /* already closed */ }
+            }
         }
     }
 }

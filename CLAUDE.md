@@ -12,7 +12,7 @@ a different Esri technology:
 - `webapp_*` → static ArcGIS Maps SDK for JS **5.0** generator (no backend):
   `webapp_create` (`kind=app|dashboard`), `webapp_github_pipeline` (deploy to GitHub + Pages)
 
-74 tools (was 156: related operations were merged into one tool with an `action` argument), 23 MCP
+75 tools (was 156: related operations were merged into one tool with an `action` argument), 24 MCP
 resources + 1 template (playbooks `arcgis://guide/<topic>`, live project, my content, one item) and 11 MCP
 prompts, grouped into toolsets (see
 **Performance** below).
@@ -50,12 +50,24 @@ arcgis-pro-salah-mcp                                  # package-relative imports
 "...\arcgispro-py3\python.exe" demos/setup_sample.py
 ```
 ```powershell
-# The .NET add-in (net10.0-windows, WPF; references Pro SDK DLLs by absolute path)
-dotnet build SalahAIBridge\SalahAIBridge.csproj -c Release
-# → bin\Release\net10.0-windows\SalahAIBridge.esriAddinX ; double-click to install.
+# The .NET add-in (net8.0-windows, WPF). The Pro API is the NuGet package Esri.ArcGISPro.Extensions30 3.6.0.59527
+# (IncludeAssets=compile), so it targets ArcGIS Pro 3.6 (desktopVersion 3.6) and loads in every later 3.x (Esri:
+# add-ins are forward compatible within 3.x, and 3.0-3.6 add-ins run on the .NET 10 Pro 3.7+ without recompiling).
+# Zipping still uses the INSTALLED Pro's Esri.ProApp.SDK.Desktop.targets (the package's own targets use
+# CodeTaskFactory, MSB4801 under dotnet build); those targets also run RegisterAddIn.exe: -p:ArcGISFolder=none skips it.
+dotnet build SalahAIBridge\SalahAIBridge.csproj -c Release -p:ArcGISFolder=none
+# → bin\Release\net8.0-windows\SalahAIBridge.esriAddinX ; double-click to install.
+# Release builds map source paths to /_/ (ContinuousIntegrationBuild): an unmapped build wrote E:\... into the DLL/PDB,
+# and the PDB feeds the "where" of every bridge error. Scan a package for local paths before publishing it.
 # ArcGIS Pro MUST be closed before reinstalling, or the old add-in stays loaded.
 # Pro installs it to  …\Documents\ArcGIS\AddIns\ArcGISPro\{6f3a1c2e-…}\  — check the
-# version in Add-In Manager (Config.daml `version`, currently 0.1.7; `live_ping` returns `addin_version`) to confirm a reload.
+# version in Add-In Manager (Config.daml `version`, currently 0.1.8; `live_ping` returns `addin_version`) to confirm a reload.
+# The machine has ArcGIS Pro 3.8.1 since 2026-11-20 (arcpy.GetInstallInfo). The released 0.1.2-0.1.7 files were
+# rebuilt here on 2026-12-10 against the installed DLLs (HintPath): they reference Pro assemblies 13.8 and need
+# Pro 3.8+ although their Config.daml says desktopVersion 3.7, and they carry local build paths. 0.1.8 is the first
+# built against the 3.6 package. Checked without a 3.6 install: every Esri type and member it references (114 / 205)
+# exists with the same signature in the 3.6, 3.7 and 3.8 reference assemblies, and .NET 10 resolves all 1,792 of
+# its references against the installed Pro 3.8.1 (scratch tool, System.Reflection.Metadata).
 ```
 
 ## Architecture
@@ -140,7 +152,7 @@ Two-file pattern per layer: **`ops.py` does the work, `server.py` exposes it.**
   (`itemType: "Notebook"`, relative `catalogPath`, absolute `pathHint`) per notebook.
   The SDK's public `Geoprocessing.OpenNotebook` takes no path, so we cannot open one in
   the live session; the user adds it via Catalog > Notebooks > Add and Open Notebook.
-- `pro/egdb.py` — the `egdb` toolset (35 `pro_egdb_*` tools): enterprise geodatabase create/enable,
+- `pro/egdb.py` — the `egdb` toolset (8 `pro_egdb_*` tools, was 35 before the merge into actions): enterprise geodatabase create/enable,
   connections, users/roles/privileges, versioning, archiving, administration, replication, cloud
   preparation. Each user brings their OWN keycodes (`authorization_file` or env
   `ARCGIS_EGDB_AUTHORIZATION_FILE`) - never put a license in the repo. Secrets are env-var NAMES. Arguments
@@ -150,6 +162,8 @@ Two-file pattern per layer: **`ops.py` does the work, `server.py` exposes it.**
   statement shown to the caller is built separately with the password masked (replacing the raw
   password missed its escaped form and leaked it - caught by a test). See **Enterprise geodatabase -
   verified facts** below.
+- `pro/layout*.py` — print layouts (`pro_layout`): see **Print layouts — verified facts** below. The design is
+  pure Python and the tool is in `_NOT_ARCPY`: it chooses between the bridge and the arcpy thread itself.
 - `pro/symbology.py` — AM/FM utility symbology (`ESRI AMFM Water` glyph font) built on
   CIM. A hand-built `CIMUniqueValueRenderer` inspected as valid yet drew nothing; the
   working approach lets `lyr.symbology.updateRenderer` build the renderer and only
@@ -172,7 +186,7 @@ Two-file pattern per layer: **`ops.py` does the work, `server.py` exposes it.**
   timeout), where the lock is Pro's own; the op's result then carries `ran_in`. No bridge / read-only mode ->
   `DatasetLocked` (`guard` returns `code="locked"` + `hint`). So `schema.py`, `validate.py` and `pipeline.py`
   and `egdb.py` get it too (they use `ops._arcpy()`); `unet` and `geoai` import `arcpy.un` / `arcpy.ia` /
-  `arcpy.geoai` themselves and wrap them with `locks.wrap_toolbox`. **Verified live** (Pro 3.7, add-in 0.1.7):
+  `arcpy.geoai` themselves and wrap them with `locks.wrap_toolbox`. **Verified live** (Pro 3.8.1, add-in 0.1.7 and 0.1.8):
   `pro add_field` on a layer of the open map returned `ran_in` and the field appeared in Pro. One case stays
   locked even inside Pro: a layer with UNSAVED edits cannot change its schema; the error then says to save or
   discard (`tests/test_full_e2e.py` covers both).
@@ -269,8 +283,8 @@ now 0.28 s. `post(..., timeout=)` is 30 s by default and 900 s for `run_gp`.
   `(tool, values, env, null, flags)` bound to the SECOND with a null progressor and `execute_helper.eval_modal`
   threw. Now the first overload is called with `flags:` named (fallbacks: `CancelableProgressor.None`, then
   without `AddOutputsToMap`), arguments built in `QueuedTask.Run`, started on the UI dispatcher.
-  **Verified live**: AddField and CalculateField ran in Pro 3.7. `BridgeServer` errors carry `where`.
-- **Add-in 0.1.7 commands, all verified live on Pro 3.7** (33 scripted steps + `tests/test_full_e2e.py`):
+  **Verified live**: AddField and CalculateField ran in Pro 3.8.1. `BridgeServer` errors carry `where`.
+- **Add-in 0.1.7 commands, all verified live on Pro 3.8.1** (33 scripted steps + `tests/test_full_e2e.py`):
   `selection` (get / select / clear; `Map.GetSelection().ToDictionary()`, `FeatureLayer.Select`),
   `layer_info` / `layer_set` (definition query, visibility, transparency, Arcade labels through the CIM label
   class, renderers through `CreateRenderer` with CIM colour ramps built in code so no style is needed, rename,
@@ -327,7 +341,9 @@ anything here; several obvious ideas turned out to be wrong.
 | `import arcgis` | 17 s after arcpy is loaded; 33-60 s cold |
 | `GIS("pro")` / a portal search | 1.0 s / 0.2-0.6 s |
 | arcgis API index build | 13 s once per arcgis version (256 s before the walker stopped importing `arcgis.learn` and skipped `arcgis.map.dataclasses`); disk cache 0.1 s |
-| full tool schema, sent every request | 74 tools = **~24.8k tokens** (chars/4; the old 156 tools were ~22.8k the same way) |
+| full tool schema, sent every request | 75 tools = **~25.6k tokens** (chars/4; `pro_layout` alone is ~700; the old 156 tools were ~22.8k the same way) |
+| `pro_layout`, headless on an `.aprx` | 1.5-3.5 s without a basemap, 4-17 s with one (per layout, arcpy already imported) |
+| `pro_layout` inside the open Pro session | 12 s to build (was 42 s before the renderer was reworked), 8-20 s per call with preview + PDF; +~75 s for the FIRST Python tool of a Pro session; 130 s on a machine at 100 % CPU |
 | server start over stdio -> `initialize` answered | 5.4 s; `tools/list` 40 ms; `pro_server action=status` 12 ms |
 | a `live_*` call with Pro closed | 0.28 s (was 2.1 s before the socket probe) |
 
@@ -350,8 +366,8 @@ model inference. Four mechanisms address that:
    and poll with `pro_server action=job` (`pro_batch` runs any tools of any layer in one call, with
    `parallel` and `background`).
 
-**Toolset gating.** `ARCGIS_SALAH_TOOLSETS` prunes tool groups at startup: `core,egdb` = 22 tools ~6.9k,
-`core,portal` = 36 tools ~11.3k, `core,geoai` = 19 tools ~5.5k (chars/4). Groups: `core` (always kept),
+**Toolset gating.** `ARCGIS_SALAH_TOOLSETS` prunes tool groups at startup: `core` = 15 tools ~3.7k, `core,live` =
+23 ~5.7k, `core,egdb` = 23 ~7.7k, `core,portal` = 37 ~12.1k, `core,geoai` = 20 ~6.3k (chars/4, measured 2026-12-10). Groups: `core` (always kept),
 `geoai`, `unet`, `schema`, `validate`, `authoring`, `egdb`, `live`, `portal_base`, `portal_data`, `portal_maps`,
 `portal_admin`, `portal_analysis`, `webapp`; the alias `portal` (`TOOLSET_ALIASES`) turns on every portal group.
 `_toolset_of` returns the FIRST matching group, so the specific portal groups precede `portal_base` ("portal_").
@@ -423,6 +439,92 @@ toolbox, importing it with `arcpy.ImportToolbox`, and **running it on real data*
   Folder` errors were not resolved. A Pro-authored model of the same chain is the missing reference.
   Esri docs (https://doc.esri.com/en/arcgis-pro/latest/arcpy/geoprocessing_and_python/): a validator can
   call `isInputValueDerived()` ("tool runs inside a model and its input comes from another tool's output").
+
+## Print layouts (`pro_layout`) — verified facts
+The server could only EXPORT an existing layout, so an agent asked for "a layout" wrote ad-hoc arcpy.mp code and the
+user called the result ugly (2026-12-10). Now: `pro/layout_plan.py` (the design: pure Python, drawn on a *canvas*,
+unit-tested on a recording canvas), `pro/layout_render.py` (`ArcpyCanvas`, arcpy.mp), `pro/layout.py` (the op:
+where it is built), `pro/layout_live.py` (entry point inside Pro), `guides/layouts.md` (the playbook).
+Built and looked at on ArcGIS Pro 3.8.1; every claim below was measured there.
+
+- **Where the numbers come from.** Esri's templates in `Resources/LayoutTemplates/en-US` (read as JSON: a `.pagx`
+  is the layout's CIM): *Title Bar* = full-bleed map over a 20 mm band on A4, title Avenir 40 pt, legend in a white
+  unoutlined box 53 mm wide, scale line bottom-left; *Summary* = 12.7 mm margins, a 38.1 mm strip of cells ruled at
+  1 pt (overview map 52.3 mm, title, credits, year, CRS, north arrow + two scale bars), Garamond; *Minimal* =
+  full-bleed map, title 14 mm from the corner. Plus published guidance (sources listed in `guides/layouts.md`)
+  and 45 example layouts that were downloaded and looked at (Esri, John Nelson, MapAction, OCHA, USGS, Census).
+- **Fonts.** Avenir Next LT Pro ships in `Pro/Resources/Fonts`, so it exists wherever the layout opens. Its
+  names as Pro wants them (read from the font files): Demi = family `AvenirNext LT Pro Regular` + style `Bold`;
+  Bold = `AvenirNext LT Pro Medium` + `Bold`. Esri's Summary/Minimal use Garamond / Gill Sans MT (Office fonts,
+  not guaranteed). Avenir has no Arabic glyphs: RTL text gets Segoe UI and Arabic words for the layout's own
+  labels (`WORDS`).
+- **arcpy facts.** Point text reports `elementWidth/Height` at once, and for dynamic text (`<dyn .../>`) the
+  width of the RESOLVED text: text is wrapped and stacked by measuring. Service-layer credits have unknown
+  length -> paragraph text; with that tag present Pro stops drawing its own credits in the frame. CIM geometry
+  (`frame`, `shape`, `units`) is plain dicts. Class labels set through `lyr.symbology` came back as the
+  defaults; through `lyr.getDefinition('V3').renderer.breaks[i].label` they stay. `SpatialReference` has no
+  `metersPerUnit` for a geographic system. `closeViews(view_type, wildcard)` exists. A check box caption that is
+  a plain string eats the underscore of `roads_clip` (access key): same trap in the add-in's WPF.
+- **Inside Pro without a toolbox.** `management.CalculateValue(expression, code_block, type)` runs Python through
+  the bridge's `run_gp`: no `.pyt`, so no "trust the code source" dialog. `ArcGISProject("CURRENT")` works there.
+  The request goes in a temp JSON file, the result comes back in `result.json` beside it; the modules are
+  `importlib.reload`-ed each run so an upgraded package needs no Pro restart.
+- **Speed inside Pro is a design constraint** (profiled there): `createMap` 13.6 s, each `setDefinition` 0.7 s,
+  `setAnchor` 0.45 s, a property set 65 ms (milliseconds outside Pro). So the locator is a second frame on the
+  SAME map with `overrideLayerVisibility` + `layerVisibilityOverrides` (no new map in the project); colours,
+  card boxes, text positions, frame borders and the locator's camera / extent indicator are written by ONE
+  `layout.setDefinition` (`ArcpyCanvas.finish`); surround anchors are set in the CIM edit they need anyway; the
+  map is moved clear of floating cards once (`refit`, `plan.best_safe_rect`), nothing is drawn twice. 42 s -> 12 s.
+- **ArcGIS Pro CRASHES** (4 reproductions, step log; dumps in `%LOCALAPPDATA%\ESRI\ErrorReports`) when a layout
+  whose view is open is deleted and a map frame is then created on a new layout: the last log line was always
+  `createMapFrame`. `closeViews` first did not help; redrawing the open layout in place was safe but took 128 s.
+  What works (5 replacements in a row, ~5 s): `swap` - build under a temporary name, open the new view, delete
+  the old layout, take its name. `layout.openView()` opens ANOTHER pane each call: call it once.
+- **A recursive inner function is a reference cycle**: `finish()` had one, it kept the canvas and so the open
+  project alive, and the NEXT layout in the same process could not save the `.aprx` (OSError). ArcPy keeps an
+  `.aprx` locked while any object of an earlier `ArcGISProject` on it lives. `_build_headless` also runs
+  `gc.collect()` before opening and once before retrying `save()`.
+- **Defaults that were decided by looking**: extent = all visible data in Pro as well as outside it (it used to
+  be the open view inside Pro, and a view zoomed out to the world gave 1:150,000,000); the legend has priority
+  over the locator map; scale bar = line with whole numbers (`SCALE_STEPS`), `computeAtCenter`, left out on Web
+  Mercator / degrees beyond 1:5M; north arrow left out beyond 1:15M; cards unoutlined.
+- **Preview image.** The tool returns `[envelope, Image]` when a preview was exported (mcp 1.28 makes
+  TextContent + ImageContent for a function annotated `-> dict`); `pro_batch` keeps the envelope only.
+- **Not seen**: the dialogs' light palette (Pro here runs the dark theme); a layout with a raster-only map;
+  Pro 3.7 or earlier.
+
+## Add-in 0.1.8 — what changed and what was verified
+An independent review of the add-in (bugs + roughness) drove this. Verified live on Pro 3.8.1: 25 scripted bridge
+checks, the 3 live e2e tests, every dialog opened and captured, Create Web App driven end to end through the UI,
+and the publish script run against the real portal with private `mcp_test_addin*` items (deleted, checked gone).
+- **Bridge**: a request with an `Origin` header -> 403 and a body not declared JSON -> 415 (a web page could post
+  `run_gp`); 8 MB body cap; non-object body / non-text command -> 400; the accept loop survives one bad
+  connection; `ping` answers `busy: true` after 8 s instead of timing out, reads the pane caption on the UI
+  thread, and carries `active_map`, `active_layout`, `last_transport_error`; unknown command names the add-in
+  version and its commands. One unexplained connection reset was seen once under 100 % CPU and not reproduced.
+- **Commands**: `run_gp` list arguments are multivalue parameters (they arrived as the text `["A","B"]`), `env`
+  is the documented name (`kwargs` still read), a tool that started is never run again; two layers of one name
+  are refused with their paths (`MapUtil.FindLayer`, `EditUtil.FindMember`) and `list_layers` returns `path`;
+  `query` / `add_layer` / `zoom_to` take `map` and fall back like the others; `add_layer` normalises mixed
+  slashes; `export_layout` writes pdf/png/jpg/tif/svg and checks the file; save/discard results are checked.
+- **Ribbon**: the Start/Stop button shows the real state (`loadOnClick="false"` + `OnUpdate`; it said "Start
+  Server" while running and the first click stopped the bridge); `Module1.LastError` explains a port in use;
+  Ping shows the project; Zoom to Layer uses the Contents selection.
+- **Dialogs**: `UI/Ui.cs` (theme-following palette, `ProWindow` owned by Pro's main window, one error dialog
+  with details behind an expander, `ProgressWindow` with Cancel that kills the child), `UI/ProPython.cs` (active
+  environment from `proenv.txt`, UTF-8 pipes, stdin JSON, `SALAH_PROGRESS:` / `SALAH_RESULT:`),
+  `UI/PreviewServer.cs` (in-process static server: `python -m http.server` started a second server on a taken
+  port without an error and outlived Pro), `UI/WebAppWizard.cs` (Create Web App and Create Dashboard were two
+  files, one an 80 % copy).
+- **Publish**: the layer is taken from the ACTIVE map (it used to be the first of that name in any map);
+  nothing the user owns is replaced unless the box is ticked (a Vector Tile re-publish used to delete every
+  item of that title; verified on the portal: ERROR 001398 without the box, same item ids with it); item ids
+  come back from `UploadServiceDefinition`'s outputs and prefill Create Web App; an Arabic layer name publishes.
+- **Deploy**: only a folder with `index.html` + `config.js` and at most 200 files / 25 MB is pushed (the
+  repository is public; `github.py` checks this before any request, also for the MCP tool); the default folder
+  is the one just generated; `pages_error` is reported.
+- `get_request` is now written by every ribbon action (it was dead: nothing ever called `AppRequest.Set`).
+- The four shell-outs all use stdin JSON + `SALAH_RESULT:` now, Publish included.
 
 ## Enterprise geodatabase — verified facts
 Tested on ArcGIS Pro 3.7 against SQL Server Express (throwaway geodatabases created by
@@ -547,24 +649,42 @@ if you keep Pro somewhere non-standard.
 
 ## Tests
 `tests/test_core.py` must stay backend-free and green with **no ArcGIS installed**
-(147 tests; they also pass with `arcgis`/`arcpy` blocked from import). It covers the envelope/guard behavior, graceful ArcPy- and
+(205 tests; they also pass with `arcgis`/`arcpy` blocked from import). It covers the envelope/guard behavior, graceful ArcPy- and
 bridge-absent degradation, the `live/policy.py` rails, `pro/metadata.py` theme
 inference, both webapp generators, the cache (including the gdb-lock-file case
 and the TTL), pipeline placeholder substitution, the `.pyt` and `.atbx`
 generators, toolset gating, the argument validation that deliberately runs
 *before* any backend import, `pro_batch`, and the portal layer against fake GIS objects (every onboarding
 rule, safety rails, the read-mode guard, REST allowlist, layer edits/renderers, knowledge index,
-resources and prompts). Anything needing a real ArcGIS install is in `tests/test_full_e2e.py` (7 tests, run
+resources and prompts). Anything needing a real ArcGIS install is in `tests/test_full_e2e.py` (8 tests, run
 with `arcgispro-py3`, skipped without arcpy): the server over real stdio, pro ops with real arcpy on a
 throwaway gdb, the lock a second process holds, and - with Pro open, the add-in and `ARCGIS_E2E_LIVE=1` -
 the live commands and the run-inside-Pro lock fallback. The stdio test exists because the server once could
 not start under `arcgispro-py3` at all (`mcp` 1.28 in the shared user site-packages, `httpx-sse` missing) and
-nothing backend-free could see it. Portal live checks (real org) still live outside the repo.
+nothing backend-free could see it. Portal live checks (real org) still live outside the repo. The e2e file also
+builds a layout with every template in a throwaway project (8 tests now; 3 of them are the live group).
 
 **Validate before importing the backend.** Ops such as `schema.add_attribute_rule`
 and `unet.trace` check their arguments first and only then call `_arcpy()`. A bad
 call then fails in microseconds instead of after a 25 s import — and the
 validation stays unit-testable in this file.
+
+## Documentation layout
+`README.md` is the short front page (what it does, quick start with the add-in from the GitHub releases, the
+ribbon, the live session, toolsets at a glance); the reference material lives in `docs/`: `TOOLS.md`, `RIBBON.md`,
+`CONFIGURATION.md`, `PERFORMANCE.md`, `TROUBLESHOOTING.md`, `GEOAI.md`, `UTILITY_NETWORK.md`,
+`ENTERPRISE_GEODATABASE.md`, `DEVELOPMENT.md` (moved out of a 1,049-line README, not rewritten). When a tool or a
+count changes, update `docs/TOOLS.md` / `docs/PERFORMANCE.md` and the README's Tools table. The screenshots in
+`docs/images/` (`arcgis-pro.png`, `ribbon.png`, `live-selection.png`, the dialog pictures) were taken with `PrintWindow` from a Pro
+session on the demo data; the signed-in account (top right of Pro's title bar) and the Catalog pane are left out
+on purpose; in the dialog pictures the account name and the folder paths were replaced with neutral text. The two
+layout pictures (`layout-panel.jpg`, `layout-title-bar.jpg`) are real `pro_layout` output on synthetic data.
+The add-in is published as GitHub releases tagged `addin-v<version>`, one `.esriAddinX` each.
+Supported: ArcGIS Pro 3.6 and later (the user's decision, 2026-12-10), stated as "compatible with 3.8"; all three
+ship Python 3.13 (3.6: arcgis 2.4.2 + pandas 2.3; 3.7: 2.4.3 + pandas 3.0; 3.8: 2.4.4 + pandas 3.0). Known 3.6
+differences: `closeViews` has no wildcard (handled in `layout_render.swap`), arcgis 2.4.2 has no `gis.admin` for
+non-admins (handled), `copy_item(folder=)` is ignored and `advanced_search` drops `filter` above 100 items (not
+handled), and the locator map's per-frame layer visibility is a 3.7 feature (not seen on 3.6).
 
 ## Where the open work is
 - `pro_symbology kind=categorized|graduated` build

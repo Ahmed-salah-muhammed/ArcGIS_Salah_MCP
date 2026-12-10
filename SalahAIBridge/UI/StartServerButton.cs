@@ -1,49 +1,53 @@
 using System;
 
 using ArcGIS.Desktop.Framework.Contracts;
-using ArcGIS.Desktop.Framework.Dialogs;
 
 namespace SalahAIBridge
 {
     /// <summary>
-    /// Salah_MCP_StartServerBtn — start / stop the live bridge listener (the real
+    /// Salah_MCP_StartServerBtn — stop / start the live bridge listener (the real
     /// <see cref="Module1"/> / <see cref="BridgeServer"/>). Loopback-only, no token.
-    /// This is the entry point: start the server, then talk to Claude / Antigravity
-    /// over MCP.
+    ///
+    /// The bridge starts by itself when ArcGIS Pro opens, so this button is a toggle that shows the REAL
+    /// state: it used to say "Start Server" from the first second, and the first click then stopped the
+    /// bridge. <c>loadOnClick="false"</c> in Config.daml is what lets <see cref="OnUpdate"/> run before the
+    /// first click.
     /// </summary>
     internal class StartServerButton : Button
     {
+        protected override void OnUpdate()
+        {
+            var module = Module1.Current;
+            bool running = module?.IsRunning == true;
+            Caption = running ? "Stop Server" : "Start Server";
+            IsChecked = running;
+            TooltipHeading = running ? "The bridge is running" : "The bridge is stopped";
+            Tooltip = running
+                ? $"Listening on http://127.0.0.1:{module.Port} for the MCP server's live_* tools. Click to stop it."
+                : (module?.LastError ?? "The assistant cannot reach this ArcGIS Pro session. Click to start the bridge.");
+        }
+
         protected override void OnClick()
         {
             try
             {
                 var module = Module1.Current;
-
                 if (module.IsRunning)
                 {
                     module.StopBridge();
-                    MessageBox.Show("MCP Live Bridge stopped.", "Salah MCP");
                 }
                 else
                 {
                     module.StartBridge();
-                    MessageBox.Show(
-                        module.IsRunning
-                            ? $"MCP Live Bridge started on http://127.0.0.1:{ReadPort()}\n\n" +
-                              "Now talk to Claude / Antigravity over MCP."
-                            : "Bridge failed to start — check ARCGIS_BRIDGE_PORT and the Debug output.",
-                        "Salah MCP");
+                    if (!module.IsRunning)
+                        Ui.Error("The bridge did not start.", module.LastError, "Salah MCP");
                 }
-
-                Caption = module.IsRunning ? "Stop Server" : "Start Server";
+                OnUpdate();
             }
             catch (Exception ex)
             {
-                MessageBox.Show($"Start/Stop failed: {ex.Message}", "Salah MCP");
+                Ui.Error("The bridge could not be switched.", ex.Message, "Salah MCP");
             }
         }
-
-        private static int ReadPort() =>
-            int.TryParse(Environment.GetEnvironmentVariable("ARCGIS_BRIDGE_PORT"), out var p) && p > 0 ? p : 2026;
     }
 }

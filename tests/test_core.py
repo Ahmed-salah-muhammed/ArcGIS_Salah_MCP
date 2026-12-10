@@ -946,7 +946,7 @@ def test_dl_notebook_follows_the_course_notebook_steps(tmp_path):
 
     out = tmp_path / "b.ipynb"
     r = dl.create_training_notebook(
-        "maskrcnn", str(out), training_data=r"F:\AI_course\AIcourse\building",
+        "maskrcnn", str(out), training_data=r"C:\data\building_chips",
         batch_size=4, epochs=30, chip_size=400, options={"pointrend": True},
         model_name="buildings_30epochs_v1")
     assert r["ok"] is True and r["data"]["status"] == "created"
@@ -980,7 +980,7 @@ def test_dl_notebook_follows_the_course_notebook_steps(tmp_path):
         assert found != -1, f"missing or out of order: {step!r}"
         pos = found + len(step)
 
-    assert r'TRAINING_DATA = r"F:\AI_course\AIcourse\building"' in code
+    assert r'TRAINING_DATA = r"C:\data\building_chips"' in code
     assert "BATCH_SIZE     = 4" in code and "EPOCHS         = 30" in code
     assert "CHIP_SIZE      = 400" in code and "POINTREND      = True" in code
 
@@ -3135,3 +3135,538 @@ def test_live_layer_and_selection_arguments(monkeypatch):
     assert server._ORIGINAL_FN["live_edit"]("calculate", layer="pts", field="A", expression="1")["code"] == "confirm_required"
     assert [c for c, _ in sent] == ["layer_info", "layer_set", "selection", "run_gp"]
     assert sent[3][1] == {"tool": "management.AddField", "args": ["pts", "STATUS", "TEXT"], "kwargs": {}}
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Layouts: the design is pure Python (layout_plan), so every template is drawn on a recording canvas here.
+# ---------------------------------------------------------------------------------------------------------
+
+class _RecordingCanvas:
+    """Stands in for the arcpy canvas: records every element, with text and legend sizes estimated."""
+
+    def __init__(self, scale=50_000, geographic=False, web_mercator=False, legend_size=(40.0, 60.0)):
+        self.facts = {"scale": scale, "geographic": geographic, "web_mercator": web_mercator, "crs": "Test CRS"}
+        self.items, self.covers, self.legend_size = [], [], legend_size
+
+    def _add(self, kind, box, name, **more):
+        item = dict(kind=kind, box=[float(v) for v in box], name=name, **more)
+        self.items.append(item)
+        return item
+
+    @staticmethod
+    def _from_anchor(x, y, w, h, anchor):
+        left = x if anchor[1] == "l" else (x - w if anchor[1] == "r" else x - w / 2)
+        bottom = y if anchor[0] == "b" else (y - h if anchor[0] == "t" else y - h / 2)
+        return (left, bottom, w, h)
+
+    def dyn(self, kind):
+        return {"crs": "WGS 1984 UTM Zone 36N", "scale": "1:50,000", "credits": "Esri, TomTom"}[kind]
+
+    def rect(self, box, fill=None, stroke=None, width=0.5, name=None):
+        return self._add("rect", box, name)
+
+    def line(self, p1, p2, stroke, width=0.5, name=None):
+        return self._add("line", (min(p1[0], p2[0]), min(p1[1], p2[1]), abs(p2[0] - p1[0]), abs(p2[1] - p1[1])), name)
+
+    def move(self, handle, box):
+        handle["box"] = [float(v) for v in box]
+
+    def cover(self, box):
+        self.covers.append(tuple(box))
+
+    def refit(self, extra_covers=()):
+        self.refits = getattr(self, "refits", []) + [list(self.covers) + [tuple(c) for c in extra_covers]]
+        return False
+
+    def text(self, x, y, text, size, family, style, color, anchor="tl", align="left", max_width=None,
+             max_lines=None, min_size=None, name=None, upper=False, tracking=0, leading=None):
+        char = size * 0.3528 * 0.52                      # about half an em per character
+        lines = 0
+        widest = 0.0
+        for par in text.split("\n"):
+            width = len(par) * char
+            n = max(1, -(-int(width) // max(int(max_width or width or 1), 1))) if max_width else 1
+            lines += n
+            widest = max(widest, min(width, max_width or width))
+        if max_lines:
+            lines = min(lines, max_lines)
+        h = lines * size * 0.3528 * 1.25
+        item = self._add("text", self._from_anchor(x, y, widest, h, anchor), name, size=size, text=text,
+                         family=family)
+        return item, widest, h, size
+
+    def paragraph(self, box, text, size, family, style, color, align="left", valign="top", name=None, halo=None,
+                  leading=None):
+        return self._add("paragraph", box, name, size=size, text=text)
+
+    def map_frame(self, box, border=None, border_width=0.0, name="Map Frame"):
+        return self._add("map_frame", box, name)
+
+    def inset(self, box, border=None, border_width=0.5, indicator=None, name="Locator Map"):
+        return self._add("inset", box, name)
+
+    def legend(self, x, y, anchor="tl", options=None, title=None, layers=None, title_font=None, heading_font=None,
+               label_font=None, size=8.5, color=None, muted=None, card=None, name="Legend"):
+        pad = card["pad"] if card else 0.0
+        w0, h0 = self.legend_size
+        used, w, h = None, w0, h0
+        for i, (mw, mh, cols) in enumerate(options):
+            cw, ch = w0 * cols, h0 / cols
+            if cw + 2 * pad <= mw + 0.01 and ch + 2 * pad <= mh + 0.01:
+                used, w, h = i, cw, ch
+                break
+        if used is None:
+            used, (w, h) = 0, (options[0][0] - 2 * pad, options[0][1] - 2 * pad)
+            self.facts["legend_shrunk"] = True
+        box = self._from_anchor(x, y, w + 2 * pad, h + 2 * pad, anchor)
+        self._add("legend", box, name, title=title)
+        if card:
+            self.cover(box)
+        return None, w + 2 * pad, h + 2 * pad, used
+
+    def scale_bar(self, x, y, anchor="bl", max_width=60.0, color=None, size=6.5, family=None, style=None,
+                  units="metric", kind="line", unit_words=None):
+        w, h = min(max_width * 0.8, 50.0), 6.0
+        self._add("scale_bar", self._from_anchor(x, y, w, h, anchor), "Scale Bar", style=kind)
+        return None, w, h
+
+    def north_arrow(self, x, y, anchor="bl", height=9.0, style="ArcGIS North 2", color=None):
+        w = height * 0.45
+        self._add("north_arrow", self._from_anchor(x, y, w, height, anchor), "North Arrow")
+        return None, w, height
+
+    def picture(self, box, path, anchor="bl", name=None):
+        self._add("picture", box, name)
+        return None, box[2], box[3]
+
+    def named(self, name):
+        return next((i for i in self.items if i["name"] == name), None)
+
+
+_LAYOUT_SPEC = dict(title="Land use in East Cairo, 2026", subtitle="Dominant use by district",
+                    description="Residential districts form a ring around the commercial core. " * 2,
+                    sources="CAPMAS 2026", author="GIS Unit")
+
+
+def _inside(a, b, tol=0.6):
+    return (a[0] >= b[0] - tol and a[1] >= b[1] - tol and a[0] + a[2] <= b[0] + b[2] + tol and
+            a[1] + a[3] <= b[1] + b[3] + tol)
+
+
+def _overlap(a, b, tol=0.5):
+    return (a[0] < b[0] + b[2] - tol and b[0] < a[0] + a[2] - tol and a[1] < b[1] + b[3] - tol and
+            b[1] < a[1] + a[3] - tol)
+
+
+@pytest.mark.parametrize("template", ["panel", "title_bar", "title_block", "minimal"])
+@pytest.mark.parametrize("page", ["A4", "A3", "A0", "Letter", "Slide"])
+@pytest.mark.parametrize("orientation", ["landscape", "portrait"])
+def test_layout_templates_keep_every_element_on_the_page(template, page, orientation):
+    from arcgis_pro_salah_mcp.pro import layout_plan as plan
+
+    spec = plan.clean_spec(dict(_LAYOUT_SPEC, template=template, page=page, orientation=orientation))
+    W, H = plan.page_size(page, orientation)
+    canvas = _RecordingCanvas()
+    info = plan.compose(canvas, spec, W, H)
+    names = [i["name"] for i in canvas.items]
+    assert {"Map Frame", "Title", "Credits", "Legend", "Scale Bar", "North Arrow"} <= set(names), names
+    assert len(names) == len(set(names)), "element names must be unique: they are how a user finds them in Pro"
+    for item in canvas.items:
+        assert _inside(item["box"], (0, 0, W, H)), (item["name"], item["box"], (W, H))
+    frame = canvas.named("Map Frame")["box"]
+    share = frame[2] * frame[3] / (W * H)
+    assert share >= {"panel": 0.45, "title_block": 0.55, "title_bar": 0.85, "minimal": 0.99}[template], share
+    assert list(info["map_box"]) == frame
+    # nothing in print smaller than 6 pt
+    assert min(i["size"] for i in canvas.items if "size" in i) >= 6.0
+    if template == "panel":
+        # the panel never runs over the map, and what is stacked in it does not collide
+        column = [i for i in canvas.items if i["kind"] in ("text", "legend", "inset", "scale_bar", "north_arrow")]
+        for item in column:
+            assert not _overlap(item["box"], frame), item["name"]
+        for i, a in enumerate(column):
+            for b in column[i + 1:]:
+                if {a["kind"], b["kind"]} == {"scale_bar", "north_arrow"}:
+                    continue
+                assert not _overlap(a["box"], b["box"]), (a["name"], b["name"])
+
+
+def test_layout_type_and_margins_follow_the_page():
+    from arcgis_pro_salah_mcp.pro import layout_plan as plan
+
+    a4, a3, a0 = (plan.tokens(*plan.page_size(p, "landscape")) for p in ("A4", "A3", "A0"))
+    assert a4["mm"]["margin"] == pytest.approx(10.0) and a3["mm"]["margin"] == pytest.approx(12.75, abs=0.1)
+    assert 24 < a0["mm"]["margin"] < 28                       # about 25 mm on A0
+    assert a4["pt"]["title"] == pytest.approx(20) and 8 <= a4["pt"]["legend"] <= 9 and a4["pt"]["small"] >= 6
+    assert a4["pt"]["title"] < a3["pt"]["title"] < a0["pt"]["title"] < 4 * a4["pt"]["title"]   # slower than the page
+    # the typeface ships with ArcGIS Pro; "Demi" is the family "...Regular" with the style "Bold"
+    assert a4["fonts"]["demi"] == ("AvenirNext LT Pro Regular", "Bold")
+    assert plan.page_size("A4", "portrait") == (210.0, 297.0) and plan.page_size("300x200", "landscape") == (300.0, 200.0)
+    assert plan.page_size("16:9", "landscape")[0] > plan.page_size("16:9", "landscape")[1]
+
+
+def test_layout_spec_is_validated_with_plain_messages():
+    from arcgis_pro_salah_mcp.pro import layout_plan as plan
+
+    for bad in (dict(template="fancy"), dict(page="A9"), dict(orientation="sideways"), dict(accent="blue"),
+                dict(theme="neon"), dict(units="cubits"), dict(panel="top"), dict(scale_bar="ruler"),
+                dict(language="fr"), dict(title="x" * 161), dict(page="10x20")):
+        with pytest.raises(plan.LayoutSpecError):
+            plan.clean_spec(bad)
+    spec = plan.clean_spec({"title": "Land use"})
+    assert spec["template"] == "panel" and spec["orientation"] == "auto" and spec["scale_bar"] == "auto"
+    assert spec["inset"] == "auto" and spec["legend"] is True and spec["language"] == "en" and spec["date"]
+    assert plan.clean_spec({"date": ""})["date"] is None                      # '' leaves the date out
+    assert plan.clean_spec({"accent": "#ff8800"})["accent"] == (255, 136, 0)
+    assert plan.clean_spec({"scale_bar": True})["scale_bar"] == "line" and plan.clean_spec({"inset": True})["inset"] is True
+    arabic = plan.clean_spec({"title": "استخدامات الأراضي في القاهرة"})
+    assert arabic["language"] == "ar" and not arabic["date"].isascii()
+    assert plan.LayoutSpecError.code == "bad_layout_spec"
+
+
+def test_layout_scale_bar_numbers_are_whole_and_round():
+    from arcgis_pro_salah_mcp.pro import layout_plan as plan
+
+    for scale in (500, 2_000, 10_000, 25_000, 150_000, 1_000_000, 5_000_000):
+        for units in ("metric", "imperial"):
+            p = plan.scale_bar_plan(scale, 50.0, units)
+            assert p["division"] == int(p["division"]) and p["division"] >= 1          # never 2.5 or 0.5
+            assert str(int(p["division"])).rstrip("0") in ("1", "2", "3", "4", "5")
+            assert p["width_mm"] <= 50.0 + 1e-6 or p["division"] == 1
+    assert plan.scale_bar_plan(150_000, 56)["label"] == "km" and plan.scale_bar_plan(150_000, 56)["division"] == 4
+    assert plan.scale_bar_plan(2_000, 50) == {"division": 50, "divisions": 2, "label": "m", "wkid": 9001,
+                                              "width_mm": 50.0}
+    assert plan.scale_bar_plan(5_000_000, 50, "imperial")["label"] == "mi"
+    assert plan.nice_scale(23_480) == 25_000 and plan.nice_scale(100_000) == 100_000 and plan.nice_scale(1_260_000) == 1_500_000
+
+
+def test_layout_tidies_only_untouched_default_class_labels():
+    from arcgis_pro_salah_mcp.pro import layout_plan as plan
+
+    raw = ["4430.000000 - 5790.000000", "5790.000001 - 8300.000000", "8300.000001 - 25228.000000"]
+    assert plan.tidy_range_labels(raw) == ["4,430 – 5,790", "5,791 – 8,300", "8,301 – 25,228"]
+    assert plan.tidy_range_labels(["0.120000 - 0.450000", "0.450001 - 0.900000"]) == ["0.12 – 0.45", "0.46 – 0.90"]
+    assert plan.tidy_range_labels(["Low", "High"]) is None                    # somebody's own words
+    assert plan.tidy_range_labels(["10 - 20", "21 - 30"]) is None              # already written by hand
+    assert plan.tidy_range_labels([]) is None
+
+
+def test_layout_keeps_the_data_clear_of_floating_cards():
+    from arcgis_pro_salah_mcp.pro import layout_plan as plan
+
+    frame = (0, 0, 297, 210)
+    legend, info, title = (220, 6, 70, 90), (6, 6, 60, 20), (8, 170, 130, 32)
+    wide = plan.best_safe_rect(frame, [legend, info, title], aspect=3.0)
+    tall = plan.best_safe_rect(frame, [legend, info, title], aspect=0.5)
+    for safe in (wide, tall):
+        assert _inside(safe, frame)
+        for card in (legend, info, title):
+            assert not _overlap(safe, card)
+    assert wide[2] > tall[2] and tall[3] >= wide[3]                    # wide data keeps the width, tall the height
+    assert plan.best_safe_rect(frame, [], 1.0) == frame
+
+    # the map is moved clear ONCE, when every card that can hide data is known (the card that holds the
+    # scale bar is only estimated then: its size depends on the scale the move decides). A panel layout
+    # floats nothing on the map and never moves it.
+    for template, cards, known in (("title_bar", 2, 2), ("minimal", 3, 3), ("title_block", 1, 1), ("panel", 0, 0)):
+        spec = plan.clean_spec(dict(_LAYOUT_SPEC, template=template))
+        canvas = _RecordingCanvas()
+        plan.compose(canvas, spec, *plan.page_size("A4", "landscape"))
+        assert len(canvas.covers) == cards, (template, canvas.covers)
+        refits = getattr(canvas, "refits", [])
+        assert len(refits) == (1 if cards else 0), (template, refits)
+        if cards:
+            assert len(refits[0]) == known
+            frame = canvas.named("Map Frame")["box"]
+            assert all(_inside(c, frame, tol=1.0) for c in refits[0]), refits[0]
+            info = canvas.named("Info card")
+            if info:                                  # the estimate covers the card that was then drawn
+                estimate = refits[0][-1]
+                assert estimate[2] >= info["box"][2] - 1 and estimate[3] >= info["box"][3] - 1, (estimate, info["box"])
+    no_basemap = _RecordingCanvas()
+    no_basemap.facts["basemap"] = 0
+    plan.compose(no_basemap, plan.clean_spec(dict(_LAYOUT_SPEC, template="title_block")), *plan.page_size("A4", "landscape"))
+    assert no_basemap.named("Locator Map") is None        # nothing to recognise the place by: no locator
+
+
+def test_layout_legend_has_priority_over_the_locator_map():
+    from arcgis_pro_salah_mcp.pro import layout_plan as plan
+
+    W, H = plan.page_size("A4", "landscape")
+
+    def draw(legend_h, **extra):
+        canvas = _RecordingCanvas(legend_size=(40.0, legend_h))
+        plan.compose(canvas, plan.clean_spec(dict(_LAYOUT_SPEC, template="panel", **extra)), W, H)
+        return canvas
+
+    short = draw(30)
+    assert short.named("Locator Map") and not short.facts.get("inset_dropped")
+    tall = draw(95)
+    assert tall.named("Locator Map") is None and tall.facts["inset_dropped"] and not tall.facts.get("legend_shrunk")
+    forced = draw(95, inset=True)
+    assert forced.named("Locator Map") and forced.facts.get("legend_shrunk")       # asked for: the legend gives way
+    assert draw(30, inset=False).named("Locator Map") is None
+    # a portrait page: a tall legend goes to two columns where the locator map would have been
+    Wp, Hp = plan.page_size("A4", "portrait")
+    canvas = _RecordingCanvas(legend_size=(40.0, 80.0))
+    plan.compose(canvas, plan.clean_spec(dict(_LAYOUT_SPEC, template="panel")), Wp, Hp)
+    assert canvas.named("Locator Map") is None and canvas.named("Legend")["box"][2] == pytest.approx(80.0)
+
+
+def test_layout_leaves_out_what_would_mislead_and_says_so():
+    from arcgis_pro_salah_mcp.pro import layout_plan as plan
+
+    W, H = plan.page_size("A4", "landscape")
+    spec = plan.clean_spec(dict(_LAYOUT_SPEC, template="panel"))
+    world = _RecordingCanvas(scale=40_000_000, web_mercator=True)
+    plan.compose(world, spec, W, H)
+    assert world.named("Scale Bar") is None and world.named("North Arrow") is None
+    notes = " ".join(plan.review(spec, world.facts))
+    assert "No scale bar" in notes and "No north arrow" in notes
+    asked = _RecordingCanvas(scale=40_000_000, web_mercator=True)
+    plan.compose(asked, plan.clean_spec(dict(_LAYOUT_SPEC, scale_bar="bar", north_arrow=True)), W, H)
+    assert asked.named("Scale Bar")["style"] == "bar" and asked.named("North Arrow")        # explicit wins
+    city = _RecordingCanvas(scale=25_000)
+    plan.compose(city, spec, W, H)
+    assert city.named("Scale Bar")["style"] == "line" and city.named("North Arrow")
+
+
+def test_layout_review_names_what_still_looks_unfinished():
+    from arcgis_pro_salah_mcp.pro import layout_plan as plan
+
+    good = plan.review(plan.clean_spec(_LAYOUT_SPEC), {"legend_layers": ["Land use", "Roads"], "legend_items": 9})
+    assert good == []
+    spec = plan.clean_spec({"title": "Map of land use"})
+    facts = {"legend_layers": ["roads_clip", "Land use"], "legend_items": 20, "numeric_legend": ["density"],
+             "geographic": True, "legend_shrunk": True, "title_shrunk": True, "operational_layers": 0}
+    notes = " ".join(plan.review(spec, facts))
+    for expected in ("says 'map'", "roads_clip", "20 entries", "say the unit", "geographic coordinate system",
+                     "No data sources", "scaled down", "set smaller", "no visible data layers"):
+        assert expected in notes, expected
+    assert "No title" in plan.review(plan.clean_spec({}), {})[0]
+    long_title = plan.clean_spec({"title": "Dominant land use by district across the eastern metropolitan area of Cairo"})
+    assert any("ten words" in n for n in plan.review(long_title, {}))
+
+
+def test_layout_arabic_titles_get_arabic_words_and_a_font_with_the_glyphs():
+    from arcgis_pro_salah_mcp.pro import layout_plan as plan
+
+    spec = plan.clean_spec(dict(title="استخدامات الأراضي في شرق القاهرة", sources="بيانات تجريبية", template="title_block"))
+    canvas = _RecordingCanvas()
+    plan.compose(canvas, spec, *plan.page_size("A4", "landscape"))
+    assert canvas.named("Title")["family"] == "Segoe UI"                      # Avenir has no Arabic glyphs
+    assert "المصادر" in canvas.named("Credits")["text"] and canvas.named("Scale label")["text"] == "مقياس الرسم"
+    assert plan.is_rtl("القاهرة") and not plan.is_rtl("Cairo")
+    english = _RecordingCanvas()
+    plan.compose(english, plan.clean_spec(dict(_LAYOUT_SPEC, template="title_block")), *plan.page_size("A4", "landscape"))
+    assert english.named("Scale label")["text"] == "SCALE" and "Sources: CAPMAS 2026" in english.named("Credits")["text"]
+
+
+def test_layout_tool_validates_before_any_backend(monkeypatch):
+    from arcgis_pro_salah_mcp import server
+    from arcgis_pro_salah_mcp.pro import layout
+
+    monkeypatch.setattr(layout, "_open_project", lambda: None)
+    started = time.perf_counter()
+    assert server.pro_layout(action="draw")["code"] == "bad_action"
+    for kwargs in (dict(template="fancy"), dict(page="A9"), dict(options={"colour": "red"}),
+                   dict(export="map.pdf"), dict(export="C:/maps/map.docx"), dict(options={"scale": -5}),
+                   dict(options={"dpi": 5}), dict(options={"extent": [1, 2, 3]}), dict(legend_labels=["a"]),
+                   dict(options="dark")):
+        out = server.pro_layout(title="Land use", aprx_path="C:/nowhere/x.aprx", **kwargs)
+        assert out["ok"] is False and out["code"] == "bad_layout_spec", (kwargs, out)
+    assert time.perf_counter() - started < 2.0                                # nothing was imported or opened
+    out = server.pro_layout(title="Land use")                                 # CURRENT, and Pro is not there
+    assert out["code"] == "no_open_project" and "add-in" in out["hint"]
+    listed = server.pro_layout(action="options")["data"]
+    assert set(listed["templates"]) == {"panel", "title_bar", "title_block", "minimal"} and "A0" in listed["pages"]
+    assert {"legend", "extent", "overwrite", "language", "accent"} <= set(listed["options"])
+    assert "pro_layout" in server._NOT_ARCPY and server._toolset_of("pro_layout") == "core"
+    assert "layouts" in server.pro_server("guide")["data"]["topics"]
+
+
+def test_layout_for_the_open_project_is_built_inside_pro(monkeypatch, tmp_path):
+    from arcgis_pro_salah_mcp.live import client
+    from arcgis_pro_salah_mcp.pro import layout
+
+    monkeypatch.setattr(layout, "_open_project", lambda: "C:/work/city.aprx")
+    monkeypatch.setattr(layout, "_preview_path", lambda: str(tmp_path / "preview.jpg"))
+    sent = {}
+
+    def fake_post(command, params=None, timeout=30):
+        import re as _re
+        sent.update(command=command, params=params, timeout=timeout)
+        request = _re.search(r"live\.run\((['\"])(.+?)\1\)", params["args"][1]).group(2).replace("\\\\", "\\")
+        sent["payload"] = json.loads(Path(request).read_text(encoding="utf-8"))
+        Path(request).with_name("result.json").write_text(json.dumps(
+            {"ok": True, "data": {"layout": "Land use", "notes": [], "preview": None}}), encoding="utf-8")
+        sent["folder"] = Path(request).parent
+        return {"ok": True, "data": {"tool": "management.CalculateValue", "outputs": ["ok"]}}
+
+    monkeypatch.setattr(client, "post", fake_post)
+    out = layout.create_layout("CURRENT", "Land use in East Cairo", legend_labels={"roads_clip": "Roads"},
+                               options={"legend": ["Roads"], "overwrite": True, "theme": "dark"})
+    assert out["ok"] and out["data"]["layout"] == "Land use" and "open ArcGIS Pro session" in out["data"]["where"]
+    assert sent["command"] == "run_gp" and sent["params"]["tool"] == "management.CalculateValue"   # no .pyt: no trust dialog
+    assert sent["params"]["args"][0] == "run()" and sent["timeout"] >= 300
+    compile(sent["params"]["args"][1], "<code block>", "exec")                 # the code sent to Pro is valid Python
+    payload = sent["payload"]
+    assert payload["spec"]["title"] == "Land use in East Cairo" and payload["spec"]["theme"] == "dark"
+    assert payload["overwrite"] is True and payload["legend_labels"] == {"roads_clip": "Roads"} and payload["open_view"] is True
+    assert not sent["folder"].exists()                                         # the request and result are cleaned up
+    # the path of the project that is open goes the same way: outside Pro the layout would be invisible there
+    sent.clear()
+    assert layout.create_layout("c:\\work\\CITY.aprx", "Land use")["ok"] and sent["command"] == "run_gp"
+
+    # Pro answered but the builder failed: its message comes back, not a generic one
+    def failing_post(command, params=None, timeout=30):
+        import re as _re
+        request = _re.search(r"live\.run\((['\"])(.+?)\1\)", params["args"][1]).group(2).replace("\\\\", "\\")
+        Path(request).with_name("result.json").write_text(json.dumps(
+            {"ok": False, "error": "LayoutSpecError: Map 'X' not found.", "code": "bad_layout_spec"}), encoding="utf-8")
+        return {"ok": True, "data": {}}
+
+    monkeypatch.setattr(client, "post", failing_post)
+    failed = layout.create_layout("CURRENT", "Land use", map_name="X")
+    assert failed["ok"] is False and failed["code"] == "bad_layout_spec" and "not found" in failed["error"]
+    monkeypatch.setattr(client, "post", lambda *a, **k: {"ok": False, "error": "bridge unreachable: timed out"})
+    assert "could not run the layout builder" in layout.create_layout("CURRENT", "Land use")["error"]
+    # read-only mode refuses: a layout changes the project
+    from arcgis_pro_salah_mcp.config import CONFIG
+    monkeypatch.setattr(CONFIG, "bridge_readonly", True)
+    assert layout.create_layout("CURRENT", "Land use")["code"] == "readonly"
+
+
+def test_layout_inside_pro_reports_failure_in_its_result_file(tmp_path, monkeypatch):
+    import sys
+
+    from arcgis_pro_salah_mcp.pro import layout_live
+
+    monkeypatch.setitem(sys.modules, "arcpy", None)                            # no ArcGIS here
+    request = tmp_path / "request.json"
+    request.write_text(json.dumps({"spec": {"title": "x"}}), encoding="utf-8")
+    assert layout_live.run(str(request)) == "error"
+    result = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
+    assert result["ok"] is False and result["error"] and result["code"]
+
+
+def test_layout_preview_image_goes_to_the_model_but_not_into_a_batch(tmp_path, monkeypatch):
+    from arcgis_pro_salah_mcp import server
+
+    picture = tmp_path / "preview.jpg"
+    picture.write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 64)
+    result = {"ok": True, "data": {"layout": "x", "preview": str(picture)}}
+    with_image = server._with_preview(result)
+    assert isinstance(with_image, list) and with_image[0] is result and type(with_image[1]).__name__ == "Image"
+    assert server._with_preview({"ok": True, "data": {"preview": str(tmp_path / "missing.jpg")}})["ok"] is True
+    assert server._with_preview({"ok": False, "error": "x"}) == {"ok": False, "error": "x"}
+    monkeypatch.setitem(server._ORIGINAL_FN, "pro_layout", lambda **kw: with_image)
+    called = server._invoke("pro_layout", {})
+    assert called["ok"] is True and called["result"] is result                 # JSON-safe: the image is dropped
+
+
+# ---------------------------------------------------------------------------------------------------------
+# What the add-in 0.1.8 work changed on the Python side
+# ---------------------------------------------------------------------------------------------------------
+
+def test_web_app_uses_the_signed_in_portal_and_escapes_its_title(tmp_path):
+    out = generator.create_web_app("Cairo <b>&</b> Giza", webmap_id="0" * 32, out_dir=str(tmp_path / "app"),
+                                   portal_url="https://gis.example.org/portal/")
+    assert out["ok"]
+    config = (tmp_path / "app" / "config.js").read_text(encoding="utf-8")
+    assert '"portalUrl": "https://gis.example.org/portal"' in config        # the portal Pro is signed in to
+    html_page = (tmp_path / "app" / "index.html").read_text(encoding="utf-8")
+    assert "<title>Cairo &lt;b&gt;&amp;&lt;/b&gt; Giza</title>" in html_page   # a title is text, not markup
+    dash = dashboard.create_dashboard("A & B", webmap_id="0" * 32, out_dir=str(tmp_path / "dash"),
+                                      portal_url="https://gis.example.org/portal")
+    assert dash["ok"] and "gis.example.org" in (tmp_path / "dash" / "config.js").read_text(encoding="utf-8")
+    assert "A &amp; B" in (tmp_path / "dash" / "index.html").read_text(encoding="utf-8")
+    default = generator.create_web_app("x", webmap_id="0" * 32, out_dir=str(tmp_path / "d"))
+    assert "arcgis.com" in (tmp_path / "d" / "config.js").read_text(encoding="utf-8") and default["ok"]
+
+
+def test_only_a_generated_app_is_pushed_to_a_public_repository(tmp_path, monkeypatch):
+    from arcgis_pro_salah_mcp.webapp import github
+
+    def no_network():
+        raise AssertionError("nothing may be sent for a folder that is not a web app")
+
+    monkeypatch.setattr(github, "_requests", no_network)
+    project = tmp_path / "project"                              # a project folder typed by mistake
+    project.mkdir()
+    (project / "city.aprx").write_bytes(b"x" * 10)
+    (project / "notes.txt").write_text("private", encoding="utf-8")
+    out = github.github_pipeline("my-app", "token", "upload", str(project))
+    assert out["ok"] is False and out["code"] == "not_a_web_app" and "public" in out["error"]
+    big = tmp_path / "big"
+    big.mkdir()
+    (big / "index.html").write_text("<html></html>", encoding="utf-8")
+    for i in range(github.MAX_FILES + 1):
+        (big / f"f{i}.txt").write_text("x", encoding="utf-8")
+    assert github.github_pipeline("my-app", "token", "upload", str(big))["code"] == "not_a_web_app"
+
+
+def test_a_site_that_could_not_be_switched_on_is_reported(tmp_path, monkeypatch):
+    from arcgis_pro_salah_mcp.webapp import github
+
+    app = tmp_path / "app"
+    assert generator.create_web_app("t", webmap_id="0" * 32, out_dir=str(app))["ok"]
+
+    class Reply:
+        def __init__(self, status, body=None, text=""):
+            self.status_code, self._body, self.text = status, body or {}, text
+
+        def json(self):
+            return self._body
+
+    class Fake:
+        def get(self, url, **kw):
+            return Reply(200, {"login": "someone"}) if url.endswith("/user") else Reply(404)
+
+        def post(self, url, **kw):
+            if url.endswith("/user/repos"):
+                return Reply(201)
+            return Reply(403, text="Resource not accessible by personal access token")   # Pages
+
+        def put(self, url, **kw):
+            return Reply(201)
+
+    monkeypatch.setattr(github, "_requests", lambda: Fake())
+    out = github.github_pipeline("my-app", "token", "live", str(app))
+    assert out["ok"] and out["data"]["files_pushed"] == out["data"]["files_total"] == 3
+    assert out["data"]["production_url"] is None and "HTTP 403" in out["data"]["pages_error"]
+    uploaded = github.github_pipeline("my-app", "token", "upload", str(app))["data"]
+    assert "pages_error" not in uploaded                         # not asked for: nothing to report
+
+
+def test_live_map_commands_name_their_map_and_the_client_skips_any_proxy(monkeypatch):
+    from arcgis_pro_salah_mcp.live import client
+    from arcgis_pro_salah_mcp.live import ops as live_ops
+
+    sent = []
+    monkeypatch.setattr(client, "post", lambda command, params=None, timeout=30: sent.append((command, params, timeout)) or {"ok": True, "data": {}})
+    live_ops.live_query("roads", "A > 1", ["A"], 5, "Map 2")
+    live_ops.live_zoom_to("roads", True, "Map 2")
+    live_ops.live_add_layer("C:/data/x.shp", "Map 2")
+    live_ops.live_export_layout("Sheet", "C:/out/sheet.png")
+    live_ops.live_export_layout("Sheet", "C:/out/sheet.pdf", 150)
+    by_command = {c: p for c, p, _ in sent}
+    assert all(p.get("map") == "Map 2" for c, p, _ in sent if c in ("query", "zoom_to", "add_layer"))
+    assert "dpi" not in sent[3][1] and sent[4][1]["dpi"] == 150   # the add-in picks 300 for pdf, 200 for pictures
+    assert sent[3][2] >= 300 and by_command["add_layer"]["path"] == "C:/data/x.shp"
+    # the opener used for the loopback bridge has no proxy handler with proxies in it
+    proxies = [h for h in client._OPENER.handlers if h.__class__.__name__ == "ProxyHandler"]
+    assert not proxies or not getattr(proxies[0], "proxies", {})
+
+
+def test_layout_says_when_pro_is_busy_instead_of_timing_out(monkeypatch):
+    from arcgis_pro_salah_mcp.live import client
+    from arcgis_pro_salah_mcp.pro import layout
+    from arcgis_pro_salah_mcp.pro import register as _reg
+
+    monkeypatch.setattr(_reg, "bridge_listening", lambda: True)
+    monkeypatch.setattr(client, "post", lambda *a, **k: {"ok": True, "data": {"busy": True, "addin_version": "0.1.8"}})
+    out = layout.create_layout("CURRENT", "Land use")
+    assert out["ok"] is False and out["code"] == "pro_busy" and "busy" in out["error"]
+    monkeypatch.setattr(client, "post", lambda *a, **k: {"ok": True, "data": {"busy": False, "project_path": None}})
+    assert layout.create_layout("CURRENT", "Land use")["code"] == "no_open_project"

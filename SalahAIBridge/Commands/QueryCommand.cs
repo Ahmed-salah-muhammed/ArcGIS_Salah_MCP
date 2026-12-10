@@ -11,9 +11,9 @@ using ArcGIS.Desktop.Mapping;
 namespace SalahAIBridge.Commands
 {
     /// <summary>
-    /// <c>query</c> — params <c>{ layer, where?, fields?, limit? }</c> →
-    /// <c>{ fields, rows[], returned }</c>. Reads attribute rows from a feature
-    /// layer in the active map. Geometry / blob / raster fields are skipped so the
+    /// <c>query</c> — params <c>{ layer, where?, fields?, limit?, map? }</c> →
+    /// <c>{ map, fields, rows[], returned }</c>. Reads attribute rows from a feature
+    /// layer of the active (or named) map. Geometry / blob / raster fields are skipped so the
     /// payload stays JSON-serializable.
     /// </summary>
     public sealed class QueryCommand : ICommand
@@ -25,10 +25,11 @@ namespace SalahAIBridge.Commands
                     ?? throw new ArgumentException("query requires 'layer'.");
                 string where = ParamUtil.GetString(@params, "where");
                 var fields = ParamUtil.GetStringList(@params, "fields");
-                int limit = ParamUtil.GetInt(@params, "limit", 10);
+                int limit = Math.Clamp(ParamUtil.GetInt(@params, "limit", 10), 1, 5000);
 
-                var map = MapUtil.ActiveView()?.Map
-                    ?? throw new InvalidOperationException("No active map view.");
+                // The same fallback as every other command: after a geoprocessing tool ran there was no
+                // active view and query alone still answered "No active map view".
+                var map = MapUtil.ResolveMap(ParamUtil.GetString(@params, "map"));
                 var fl = MapUtil.FindFeatureLayer(map, layerName);
 
                 var qf = new QueryFilter();
@@ -62,6 +63,7 @@ namespace SalahAIBridge.Commands
 
                 return new Dictionary<string, object>
                 {
+                    ["map"] = map.Name,
                     ["fields"] = outFields ?? new List<string>(),
                     ["rows"] = rows,
                     ["returned"] = rows.Count,

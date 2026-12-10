@@ -21,6 +21,11 @@ from .._result import err
 from ..config import CONFIG
 
 
+# The bridge is on this machine: never through a proxy. urllib takes the Windows system proxy by default, and
+# its "bypass for local addresses" rule only matches host names without a dot, so 127.0.0.1 was sent to it.
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _base_url() -> str:
     return f"http://127.0.0.1:{CONFIG.bridge_port}"
 
@@ -57,7 +62,7 @@ def post(command: str, params: dict | None = None, timeout: float = 30) -> dict:
 
     request = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as resp:
+        with _OPENER.open(request, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         # Auth/transport failure (401/400/500). Prefer the add-in's own JSON
@@ -86,7 +91,7 @@ def health() -> dict:
         return closed
     url = f"{_base_url()}/health"
     try:
-        with urllib.request.urlopen(url, timeout=5) as resp:
+        with _OPENER.open(url, timeout=5) as resp:
             raw = resp.read().decode("utf-8")
     except urllib.error.URLError as exc:
         return err(f"bridge unreachable: {exc.reason}")

@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Linq;
 using System.Text.Json;
 
 namespace SalahAIBridge.Commands
@@ -48,7 +49,7 @@ namespace SalahAIBridge.Commands
             return list;
         }
 
-        /// <summary>Positional GP args as CLR objects (string/long/double/bool/null).</summary>
+        /// <summary>Positional GP args as CLR objects (string/long/double/bool/null, and lists of them).</summary>
         public static object[] GetObjectArray(JsonElement p, string name)
         {
             var list = new List<object>();
@@ -59,19 +60,31 @@ namespace SalahAIBridge.Commands
             return list.ToArray();
         }
 
-        /// <summary>An object of string→string pairs (e.g. GP environment overrides).</summary>
-        public static IEnumerable<KeyValuePair<string, string>> GetStringMap(JsonElement p, string name)
+        /// <summary>
+        /// An object of string→string pairs (GP environment overrides). The first name that is present wins,
+        /// so a newer client can send <c>env</c> while an older one still sends <c>kwargs</c>.
+        /// </summary>
+        public static IEnumerable<KeyValuePair<string, string>> GetStringMap(JsonElement p, params string[] names)
         {
             var list = new List<KeyValuePair<string, string>>();
-            if (p.ValueKind == JsonValueKind.Object &&
-                p.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Object)
+            if (p.ValueKind != JsonValueKind.Object) return list;
+            foreach (var name in names)
+            {
+                if (!p.TryGetProperty(name, out var v) || v.ValueKind != JsonValueKind.Object) continue;
                 foreach (var prop in v.EnumerateObject())
                     list.Add(new KeyValuePair<string, string>(
                         prop.Name,
                         prop.Value.ValueKind == JsonValueKind.String ? prop.Value.GetString() : prop.Value.ToString()));
+                break;
+            }
             return list;
         }
 
+        /// <summary>
+        /// JSON → the CLR value <c>Geoprocessing.MakeValueArray</c> understands. An array becomes a list: a
+        /// multivalue parameter (Merge inputs, the fields of Dissolve or DeleteField) used to arrive as the
+        /// literal text <c>["A","B"]</c> and the tool failed with a misleading "does not exist".
+        /// </summary>
         private static object JsonToClr(JsonElement e) => e.ValueKind switch
         {
             JsonValueKind.String => e.GetString(),
@@ -79,6 +92,8 @@ namespace SalahAIBridge.Commands
             JsonValueKind.True => true,
             JsonValueKind.False => false,
             JsonValueKind.Null => null,
+            JsonValueKind.Undefined => null,
+            JsonValueKind.Array => e.EnumerateArray().Select(JsonToClr).ToList(),
             _ => e.ToString(),
         };
     }

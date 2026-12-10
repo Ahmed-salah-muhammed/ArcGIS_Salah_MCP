@@ -218,10 +218,10 @@ through the shared gdb on disk and the Portal.
 
 | Piece | Choice |
 | --- | --- |
-| ArcGIS Pro | 3.7 (ArcPy 3.x) |
-| Pro SDK | ArcGIS Pro SDK for .NET, **.NET 10**, **Visual Studio 2026 (18.3.2+)** + ArcGIS Pro SDK templates |
-| MCP server | Python 3.11 (`arcgispro-py3`), `mcp` (FastMCP) |
-| Portal | `arcgis` (ArcGIS API for Python) 2.x |
+| ArcGIS Pro | 3.6 or later, tested on 3.8.1 (the first versions were written on 3.7) |
+| Pro SDK | ArcGIS Pro SDK 3.6 for .NET (NuGet `Esri.ArcGISPro.Extensions30` 3.6.0.59527), **.NET 8**: the add-in runs in Pro 3.6 (.NET 8) and in 3.7+ (.NET 10) |
+| MCP server | Python 3.13 (`arcgispro-py3` of Pro 3.6, 3.7 and 3.8), `mcp` 1.x (FastMCP; `mcp` 2 removed it) |
+| Portal | `arcgis` (ArcGIS API for Python) 2.4.2 or later (Pro 3.6 ships 2.4.2, 3.7 2.4.3, 3.8 2.4.4) |
 | Web app | ArcGIS Maps SDK for JavaScript **5.0** (CDN module bundle: core + map components + Calcite; no build step) |
 | Transport | stdio (Claude↔MCP), HTTP/JSON loopback (MCP↔add-in) |
 

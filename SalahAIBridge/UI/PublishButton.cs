@@ -1,13 +1,12 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Media;
 
 using ArcGIS.Desktop.Core;
 using ArcGIS.Desktop.Framework.Threading.Tasks;
@@ -16,245 +15,260 @@ using ArcGIS.Desktop.Mapping;
 namespace SalahAIBridge
 {
     /// <summary>
-    /// Salah_MCP_PublishBtn — pick feature layers from a dark checklist and publish
-    /// them straight to the signed-in ArcGIS Online / Portal as hosted feature
-    /// layers, into a (new) folder — with data-derived metadata and an optional
-    /// Web Map. No agent required.
+    /// Salah_MCP_PublishBtn — pick feature layers of the ACTIVE map and publish them to the signed-in ArcGIS
+    /// Online / Enterprise portal as hosted feature, tile or vector tile layers, into a folder, with
+    /// data-derived metadata and an optional web map. No agent required.
     ///
-    /// The Pro .NET SDK has no managed publish API, so the work runs in Pro's
-    /// bundled Python (arcgispro-py3): arcpy sharing
-    /// (getWebLayerSharingDraft → StageService → UploadServiceDefinition) sets the
-    /// item summary/description/tags from each layer's geometry, feature count and
-    /// fields; the optional web map is built with the ArcGIS API for Python
-    /// (GIS("pro")). Prereqs: signed in + project saved.
+    /// The Pro .NET SDK has no managed publish API, so the work runs in Pro's Python (<see cref="ProPython"/>):
+    /// arcpy sharing (getWebLayerSharingDraft → StageService → UploadServiceDefinition) with the item
+    /// summary / description / tags from each layer's geometry, feature count and fields; the optional web
+    /// map is written with the ArcGIS API for Python (GIS("pro")). Prerequisites: signed in, project saved.
+    ///
+    /// What changed after a review of what could go wrong for a user:
+    /// the layer is taken from the map the user is looking at (the first layer of that name in ANY map of the
+    /// project used to be published); an item of the same name is only replaced when the user ticks the box
+    /// for it (a re-publish as Vector Tile used to delete every item of that title, whatever its type); the
+    /// item ids come back, are shown as links and prefill Create Web App; the publish can be cancelled; and
+    /// names outside the machine's code page (Arabic) no longer break the first progress line.
     /// </summary>
     internal class PublishButton : ArcGIS.Desktop.Framework.Contracts.Button
     {
-        // Last-resort fallback only; ResolveProPython() normally derives the path
-        // from the running ArcGIS Pro process.
-        private const string DefaultProPython =
-            @"C:\Program Files\ArcGIS\Pro\bin\Python\envs\arcgispro-py3\python.exe";
+        private const string Title = "Salah MCP — Publish";
+        private static bool _busy;
+
+        private sealed class LayerRow
+        {
+            public string Name, Display;
+            public int Occurrence;                 // which of the layers of this name in the map (0-based)
+        }
+
+        private sealed class Ctx
+        {
+            public string User, PortalUrl, ProjectPath, MapName;
+            public bool HasEdits;
+            public List<LayerRow> Layers = new();
+        }
+
+        private sealed class LayerSpec
+        {
+            public string Name, Type = "FEATURE";  // FEATURE | TILE | VECTOR_TILE
+            public int Occurrence;
+        }
+
+        private sealed class Choice
+        {
+            public List<LayerSpec> Layers = new();
+            public string Folder;
+            public bool MakeWebMap, Overwrite;
+        }
 
         protected override async void OnClick()
         {
+            if (_busy)
+            {
+                Ui.Info("A publish is already running. Wait for it to finish, or cancel it in its window.", Title);
+                return;
+            }
             try
             {
                 var ctx = await QueuedTask.Run(() =>
                 {
                     var portal = ArcGISPortalManager.Current?.GetActivePortal();
                     var map = MapView.Active?.Map;
-                    var layers = map?.GetLayersAsFlattenedList()
-                                    .OfType<FeatureLayer>()
-                                    .Select(l => l.Name)
-                                    .Distinct()
-                                    .ToList() ?? new List<string>();
+                    var rows = new List<LayerRow>();
+                    if (map != null)
+                    {
+                        var layers = map.GetLayersAsFlattenedList().OfType<FeatureLayer>().ToList();
+                        var seen = new Dictionary<string, int>(StringComparer.Ordinal);
+                        foreach (var layer in layers)
+                        {
+                            seen.TryGetValue(layer.Name, out int n);
+                            seen[layer.Name] = n + 1;
+                            int same = layers.Count(l => l.Name == layer.Name);
+                            // two layers of one name: their group path, and their order in the Contents pane
+                            rows.Add(new LayerRow
+                            {
+                                Name = layer.Name,
+                                Occurrence = n,
+                                Display = same > 1
+                                    ? $"{Commands.MapUtil.PathOf(layer)}  ({n + 1} of {same} with this name)"
+                                    : layer.Name,
+                            });
+                        }
+                    }
                     return new Ctx
                     {
                         User = portal?.GetSignOnUsername(),
                         PortalUrl = portal?.PortalUri?.ToString(),
                         ProjectPath = Project.Current?.Path,
-                        Layers = layers,
+                        MapName = map?.Name,
+                        HasEdits = Project.Current?.HasEdits ?? false,
+                        Layers = rows,
                     };
                 });
 
                 if (string.IsNullOrEmpty(ctx.User))
                 {
-                    MessageBox.Show("Sign in to ArcGIS Online / your portal first (top-right of ArcGIS Pro).",
-                        "Salah MCP — Publish");
+                    Ui.Warn("Sign in to ArcGIS Online or your portal first (top right of ArcGIS Pro).", Title);
+                    return;
+                }
+                if (ctx.MapName == null)
+                {
+                    Ui.Warn("Click the map you want to publish from first: no map view is active.", Title);
                     return;
                 }
                 if (ctx.Layers.Count == 0)
                 {
-                    MessageBox.Show("The active map has no feature layers to publish.", "Salah MCP — Publish");
+                    Ui.Warn($"The map \"{ctx.MapName}\" has no feature layers to publish.", Title);
                     return;
                 }
                 if (string.IsNullOrEmpty(ctx.ProjectPath) || !File.Exists(ctx.ProjectPath))
                 {
-                    MessageBox.Show("Save the project first (File ▸ Save) so the latest layers can be published.",
-                        "Salah MCP — Publish");
+                    Ui.Warn("Save the project first (Project > Save): the layers are published from the saved project.", Title);
                     return;
                 }
 
                 var choice = ShowPublishDialog(ctx);
-                if (choice == null || choice.Layers.Count == 0)
+                if (choice == null) return;
+
+                if (ctx.HasEdits && !Ui.Confirm(
+                        "There are unsaved edits. Only saved data is published: the edits you have not saved will " +
+                        "not be in the published layers.\n\nPublish anyway?", Title))
                     return;
 
-                try { await Project.Current.SaveAsync(); } catch { /* best effort */ }
+                // The script reads the .aprx from disk, so what is not saved is not published.
+                bool saved;
+                try { saved = await Project.Current.SaveAsync(); }
+                catch { saved = false; }
+                if (!saved)
+                {
+                    Ui.Warn("The project could not be saved, so the latest changes would not be published. " +
+                            "Save it yourself (Project > Save) and publish again.", Title);
+                    return;
+                }
 
-                var (progWin, progLabel) = ShowProgress("Starting…");
-                List<Result> results;
+                using var cts = new CancellationTokenSource();
+                var progress = new ProgressWindow(Title + " (you can keep working)", "Starting…", cts.Cancel);
+                ProPython.Result res;
+                _busy = true;
                 try
                 {
-                    results = await PublishAsync(ctx.ProjectPath, choice.Folder, choice.MakeWebMap,
-                        choice.Layers, msg => progLabel.Text = msg);
+                    string script = Path.Combine(Path.GetTempPath(), "salah_mcp_publish.py");
+                    File.WriteAllText(script, PublishScript, new System.Text.UTF8Encoding(false));
+                    res = await ProPython.RunScriptAsync(script, new
+                    {
+                        aprx = ctx.ProjectPath,
+                        map = ctx.MapName,
+                        folder = choice.Folder,
+                        make_webmap = choice.MakeWebMap,
+                        overwrite = choice.Overwrite,
+                        layers = choice.Layers.Select(l => new { name = l.Name, type = l.Type, occurrence = l.Occurrence }),
+                    }, progress.Report, cts.Token);
                 }
                 finally
                 {
-                    progWin.Close();
+                    _busy = false;
+                    progress.Close();
                 }
 
-                int ok = results.Count(r => r.Ok);
-                string lines = string.Join("\n", results.Select(r =>
-                    (r.Ok ? "✓ " : "✗ ") + r.Layer +
-                    (r.Ok
-                        ? (string.IsNullOrEmpty(r.Meta) ? "" : "   " + r.Meta)
-                        : "   — " + r.Error)));
+                if (res.Cancelled)
+                {
+                    Ui.Info("The publish was cancelled. A layer that was already uploading may still appear in your content.", Title);
+                    return;
+                }
+                if (!res.Ok)
+                {
+                    Ui.Error("The layers could not be published.",
+                        res.Details == null ? res.Error : res.Error + "\n\n" + res.Details, Title);
+                    return;
+                }
 
-                MessageBox.Show(
-                    $"Published {ok}/{results.Count} item(s) into folder \"{choice.Folder}\" on\n{ctx.PortalUrl}\n\n{lines}",
-                    "Salah MCP — Publish");
+                ShowResults(ctx, choice, res.Data, progress.WasHidden);
             }
             catch (Exception ex)
             {
-                MessageBox.Show($"Publish error: {ex.Message}", "Salah MCP — Publish");
+                Ui.Error("Publishing failed.", ex.Message, Title);
             }
         }
 
         // ---------------------------------------------------------------------
-        //  Dark-themed layer checklist (matches ArcGIS Pro dark mode)
+        //  The dialog
         // ---------------------------------------------------------------------
         private static Choice ShowPublishDialog(Ctx ctx)
         {
-            Brush bgDark = Hex("#252526"), inputBg = Hex("#1e1e1e"), white = Brushes.White,
-                  gray = Hex("#aaaaaa"), accent = Hex("#007acc"), btnBg = Hex("#3e3e42");
-            var seg = new FontFamily("Segoe UI");
+            var panel = new StackPanel();
+            panel.Children.Add(Ui.Label($"Publish layers of the map \"{ctx.MapName}\" to {ctx.PortalUrl}  as {ctx.User}",
+                12, muted: true, margin: new Thickness(0, 0, 0, 12)));
 
-            var panel = new StackPanel { Background = bgDark };
+            panel.Children.Add(Ui.Label("Folder (created if it does not exist)", margin: new Thickness(0, 0, 0, 4)));
+            var folderBox = Ui.Input(Session.Recall("publish.folder", "Salah MCP"));
+            panel.Children.Add(folderBox);
 
-            panel.Children.Add(new TextBlock
-            {
-                Text = $"Publish to {ctx.PortalUrl}  ({ctx.User})",
-                Foreground = gray, FontFamily = seg, FontSize = 12,
-                TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 10),
-            });
+            var selectAll = Ui.Check("Select all");
+            selectAll.Foreground = Ui.Muted;
+            selectAll.Margin = new Thickness(0, 12, 0, 6);
+            var setAll = Ui.Combo(new[] { "Set every type to…", "Feature", "Tile", "Vector Tile" }, 0, 150);
+            setAll.ToolTip = "Feature: an editable hosted feature layer.\n" +
+                             "Tile: pre-drawn raster tiles (fast, not editable; caching may cost credits on ArcGIS Online).\n" +
+                             "Vector Tile: vector tiles styled in the browser (sharp at any zoom).";
+            var header = new DockPanel { LastChildFill = false };
+            DockPanel.SetDock(setAll, Dock.Right);
+            header.Children.Add(setAll);
+            header.Children.Add(selectAll);
+            panel.Children.Add(header);
 
-            var folderBox = new TextBox
-            {
-                Text = "Salah MCP", Background = inputBg, Foreground = white, BorderBrush = btnBg,
-                BorderThickness = new Thickness(1), Padding = new Thickness(6, 3, 6, 3),
-                FontFamily = seg, FontSize = 13, CaretBrush = white, MinWidth = 220,
-            };
-            var folderRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 12) };
-            folderRow.Children.Add(new TextBlock
-            {
-                Text = "New folder:", Foreground = white, FontFamily = seg, FontSize = 13,
-                VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0),
-            });
-            folderRow.Children.Add(folderBox);
-            panel.Children.Add(folderRow);
-
-            var selectAll = new CheckBox
-            {
-                Content = "Select all", Foreground = gray, FontFamily = seg, FontSize = 12,
-                Margin = new Thickness(0, 0, 0, 6),
-            };
-            panel.Children.Add(selectAll);
-
-            // Each row = [checkbox: layer name] ............... [type combo].
-            // The per-row combo is what makes mixed-type publishing possible.
-            var rows = new List<(CheckBox cb, ComboBox combo)>();
+            // Each row = [checkbox: layer name] ............... [type]. The type per row is what makes
+            // publishing layers as different types in one go possible.
+            var rows = new List<(CheckBox cb, ComboBox combo, LayerRow layer)>();
             var list = new StackPanel();
-            foreach (var name in ctx.Layers)
+            foreach (var layer in ctx.Layers)
             {
-                var cb = new CheckBox
-                {
-                    Content = name, Foreground = white, FontFamily = seg, FontSize = 13,
-                    VerticalAlignment = VerticalAlignment.Center,
-                };
-                var combo = new ComboBox
-                {
-                    Width = 110, FontFamily = seg, FontSize = 12, Background = inputBg,
-                    Foreground = white, BorderBrush = btnBg, BorderThickness = new Thickness(1),
-                    VerticalAlignment = VerticalAlignment.Center,
-                };
-                foreach (var t in new[] { "Feature", "Tile", "Vector Tile" }) combo.Items.Add(t);
-                
-                combo.SelectedIndex = 0;
-
+                var cb = Ui.Check(layer.Display, tooltip: layer.Display);
+                var combo = Ui.Combo(new[] { "Feature", "Tile", "Vector Tile" }, 0, 110);
                 var row = new DockPanel { Margin = new Thickness(2, 3, 2, 3) };
                 DockPanel.SetDock(combo, Dock.Right);
                 row.Children.Add(combo);
-                row.Children.Add(cb);   // fills the remaining width to the left of the combo
-                rows.Add((cb, combo));
+                row.Children.Add(cb);              // fills the width left of the type
+                rows.Add((cb, combo, layer));
                 list.Children.Add(row);
             }
             selectAll.Checked += (_, _) => rows.ForEach(r => r.cb.IsChecked = true);
             selectAll.Unchecked += (_, _) => rows.ForEach(r => r.cb.IsChecked = false);
+            setAll.SelectionChanged += (_, _) =>
+            {
+                if (setAll.SelectedIndex <= 0) return;
+                string type = (string)setAll.SelectedItem;
+                rows.ForEach(r => r.combo.SelectedItem = type);
+                setAll.SelectedIndex = 0;
+            };
 
             panel.Children.Add(new Border
             {
-                Background = inputBg, BorderBrush = btnBg, BorderThickness = new Thickness(1),
+                Background = Ui.InputBg, BorderBrush = Ui.Line, BorderThickness = new Thickness(1),
                 Padding = new Thickness(8), MaxHeight = 240,
                 Child = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = list },
             });
 
-            // --- Layer Type: per-row combos above set the type for each layer.
-            // These radios are a convenience that bulk-applies one type to all rows
-            // (mix freely afterwards by changing individual row combos). ---
-            var typeHeader = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 14, 0, 6) };
-            typeHeader.Children.Add(new TextBlock
-            {
-                Text = "Layer Type — set all to:", Foreground = white, FontFamily = seg, FontSize = 13,
-                FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center,
-            });
-            typeHeader.Children.Add(new TextBlock
-            {
-                Text = " ⓘ", Foreground = accent, FontFamily = seg, FontSize = 13,
-                VerticalAlignment = VerticalAlignment.Center,
-                ToolTip = "Each layer is published as its own type — set them individually in the list above, " +
-                          "or use these to apply one type to every layer.\n\n" +
-                          "Feature: editable hosted feature layer (vector).\n" +
-                          "Tile: pre-rendered raster map tiles (fast, not editable).\n" +
-                          "Vector Tile: vector tiles styled on the client (crisp at any zoom).",
-            });
-            panel.Children.Add(typeHeader);
-
-            void SetAllType(string display) => rows.ForEach(r => r.combo.SelectedItem = display);
-            RadioButton TypeRadio(string display) => new()
-            {
-                Content = display, GroupName = "layertype",
-                Foreground = white, FontFamily = seg, FontSize = 13, Margin = new Thickness(0, 0, 14, 0),
-            };
-            var typeFeature = TypeRadio("Feature");
-            var typeTile = TypeRadio("Tile");
-            var typeVector = TypeRadio("Vector Tile");
-            typeFeature.Checked += (_, _) => SetAllType("Feature");
-            typeTile.Checked += (_, _) => SetAllType("Tile");
-            typeVector.Checked += (_, _) => SetAllType("Vector Tile");
-            var setAllRow = new StackPanel { Orientation = Orientation.Horizontal };
-            setAllRow.Children.Add(typeFeature);
-            setAllRow.Children.Add(typeTile);
-            setAllRow.Children.Add(typeVector);
-            panel.Children.Add(setAllRow);
-
-            var makeMap = new CheckBox
-            {
-                Content = "Create a Web Map of these layers in the folder",
-                Foreground = white, FontFamily = seg, FontSize = 13,
-                Margin = new Thickness(0, 12, 0, 0),
-            };
+            var makeMap = Ui.Check("Create a web map of these layers in the folder", Session.Recall("publish.webmap", "") == "1");
+            makeMap.Margin = new Thickness(0, 12, 0, 0);
             panel.Children.Add(makeMap);
 
-            var start = PillButton.Create("Start Publishing", 140, 30, accent, white, isDefault: true);
-            start.Margin = new Thickness(0, 0, 10, 0);
+            var overwrite = Ui.Check("Replace items of the same name that I already own", false,
+                "Off: a layer whose name already exists in your content is not published, and the result says so.\n" +
+                "On: the existing hosted layer of that name is overwritten (Feature) or deleted and published again " +
+                "(Tile, Vector Tile). Edits made online to the old layer are lost.");
+            overwrite.Margin = new Thickness(0, 8, 0, 0);
+            panel.Children.Add(overwrite);
 
-            var cancel = PillButton.Create("Cancel", 90, 30, btnBg, white, isCancel: true);
-            var btnRow = new StackPanel
-            {
-                Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right,
-                Margin = new Thickness(0, 16, 0, 0),
-            };
-            btnRow.Children.Add(start);
-            btnRow.Children.Add(cancel);
-            panel.Children.Add(btnRow);
+            panel.Children.Add(Ui.Label(
+                "The project is saved first. The items are published private: share them from the portal.",
+                11, muted: true, margin: new Thickness(0, 12, 0, 0)));
 
-            var window = new Window
-            {
-                Title = "Salah MCP — Publish layers",
-                Content = new Border { Background = bgDark, Padding = new Thickness(18), Child = panel },
-                Width = 460, SizeToContent = SizeToContent.Height, ResizeMode = ResizeMode.NoResize,
-                WindowStartupLocation = WindowStartupLocation.CenterScreen, Background = bgDark,
-            };
+            var start = Ui.Primary("Publish", 120);
+            var cancel = Ui.Secondary("Cancel", 90, isCancel: true);
+            panel.Children.Add(Ui.Buttons(start, cancel));
+
+            var window = Ui.Dialog("Salah MCP — Publish layers", panel, 480);
 
             static string Code(string display) =>
                 display == "Tile" ? "TILE" : display == "Vector Tile" ? "VECTOR_TILE" : "FEATURE";
@@ -265,21 +279,36 @@ namespace SalahAIBridge
                 var picked = rows.Where(r => r.cb.IsChecked == true)
                     .Select(r => new LayerSpec
                     {
-                        Name = (string)r.cb.Content,
+                        Name = r.layer.Name,
+                        Occurrence = r.layer.Occurrence,
                         Type = Code((string)r.combo.SelectedItem ?? "Feature"),
                     })
                     .ToList();
                 if (picked.Count == 0)
                 {
-                    MessageBox.Show("Check at least one layer to publish.", "Salah MCP — Publish");
+                    Ui.Warn("Tick at least one layer to publish.", Title);
                     return;
                 }
+                string folder = string.IsNullOrWhiteSpace(folderBox.Text) ? "Salah MCP" : folderBox.Text.Trim();
+                if (folder.IndexOfAny(new[] { '/', '\\', '<', '>' }) >= 0)
+                {
+                    Ui.Warn("A folder name cannot contain / \\ < or >.", Title);
+                    folderBox.Focus();
+                    return;
+                }
+                if (overwrite.IsChecked == true && !Ui.Confirm(
+                        "Items of the same name that you already own will be replaced, and edits made online to " +
+                        "them are lost.\n\nReplace them?", Title))
+                    return;
                 choice = new Choice
                 {
                     Layers = picked,
-                    Folder = string.IsNullOrWhiteSpace(folderBox.Text) ? "Salah MCP" : folderBox.Text.Trim(),
+                    Folder = folder,
                     MakeWebMap = makeMap.IsChecked == true,
+                    Overwrite = overwrite.IsChecked == true,
                 };
+                Session.Remember("publish.folder", folder);
+                Session.Remember("publish.webmap", choice.MakeWebMap ? "1" : "0");
                 window.DialogResult = true;
             };
             window.ShowDialog();
@@ -287,127 +316,80 @@ namespace SalahAIBridge
         }
 
         // ---------------------------------------------------------------------
-        //  Live "Publishing…" window (indeterminate; text updated per step)
+        //  The result: what was published, with links, and what to do next
         // ---------------------------------------------------------------------
-        private static (Window window, TextBlock label) ShowProgress(string message)
+        private static void ShowResults(Ctx ctx, Choice choice, JsonElement data, bool wasHidden)
         {
-            var label = new TextBlock
-            {
-                Text = message, Foreground = Brushes.White, FontFamily = new FontFamily("Segoe UI"),
-                FontSize = 13, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 14),
-            };
+            var results = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("results", out var r) &&
+                          r.ValueKind == JsonValueKind.Array ? r.EnumerateArray().ToList() : new List<JsonElement>();
+            string Str(JsonElement e, string name) =>
+                e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+            int ok = results.Count(e => e.TryGetProperty("ok", out var o) && o.ValueKind == JsonValueKind.True);
+            string portal = (ctx.PortalUrl ?? "https://www.arcgis.com/").TrimEnd('/');
+
             var panel = new StackPanel();
-            panel.Children.Add(label);
-            panel.Children.Add(new ProgressBar
+            panel.Children.Add(Ui.Label($"{ok} of {results.Count} published into the folder \"{choice.Folder}\"", 13,
+                bold: true, margin: new Thickness(0, 0, 0, 10)));
+
+            string webMapId = null;
+            var layerIds = new List<string>();
+            foreach (var e in results)
             {
-                IsIndeterminate = true, Height = 10, Foreground = Hex("#007acc"),
-                Background = Hex("#1e1e1e"), BorderThickness = new Thickness(0),
-            });
+                bool good = e.TryGetProperty("ok", out var o) && o.ValueKind == JsonValueKind.True;
+                string name = Str(e, "layer") ?? "(layer)";
+                string id = Str(e, "item_id");
+                bool isMap = Str(e, "kind") == "webmap";
 
-            // Explicit "Hide" — tucks the window to the taskbar so you can go do
-            // something else (browser, another tool) while publishing keeps running
-            // in the background. Restore it any time from the taskbar; it closes
-            // itself when the work finishes.
-            var hide = PillButton.Create("Hide", 90, 28, Hex("#3e3e42"), Brushes.White);
-            hide.HorizontalAlignment = HorizontalAlignment.Right;
-            hide.Margin = new Thickness(0, 16, 0, 0);
-            panel.Children.Add(hide);
-
-            // Modeless + a normal title bar so you can minimize / move / resize it
-            // and keep working in ArcGIS Pro while publishing runs in the background.
-            // Not Topmost, and shown in the taskbar so it can be restored after hiding.
-            var win = new Window
-            {
-                Title = "Salah MCP — Publishing (running in background)",
-                Content = new Border { Background = Hex("#252526"), Padding = new Thickness(20), Child = panel },
-                Width = 420, Height = 175, MinWidth = 320, MinHeight = 140,
-                SizeToContent = SizeToContent.Manual, ResizeMode = ResizeMode.CanResize,
-                WindowStartupLocation = WindowStartupLocation.CenterScreen, Background = Hex("#252526"),
-                WindowStyle = WindowStyle.SingleBorderWindow, ShowInTaskbar = true, Topmost = false,
-            };
-            hide.Click += (_, _) => win.WindowState = WindowState.Minimized;
-            win.Show();
-            return (win, label);
-        }
-
-        // ---------------------------------------------------------------------
-        //  Direct publish via Pro's Python (arcpy sharing + ArcGIS API webmap)
-        // ---------------------------------------------------------------------
-        private static async Task<List<Result>> PublishAsync(
-            string projectPath, string folder, bool makeWebMap,
-            List<LayerSpec> layers, Action<string> onProgress)
-        {
-            string py = ResolveProPython();
-            if (py == null)
-                return new() { new Result { Layer = "*", Ok = false,
-                    Error = "Could not locate arcgispro-py3 python.exe. Set ARCGIS_PRO_PYTHON to its full path." } };
-
-            string scriptPath = Path.Combine(Path.GetTempPath(), "geogenai_publish.py");
-            File.WriteAllText(scriptPath, PublishScript);
-
-            var psi = new ProcessStartInfo
-            {
-                FileName = py,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            };
-            psi.ArgumentList.Add(scriptPath);
-            psi.ArgumentList.Add(projectPath);
-            psi.ArgumentList.Add(folder);
-            psi.ArgumentList.Add(makeWebMap ? "1" : "0");
-            // Each layer is passed as a (name, type) pair so types can be mixed.
-            foreach (var l in layers)
-            {
-                psi.ArgumentList.Add(l.Name);
-                psi.ArgumentList.Add(string.IsNullOrWhiteSpace(l.Type) ? "FEATURE" : l.Type);
-            }
-
-            using var proc = new Process { StartInfo = psi };
-            proc.Start();
-            var errTask = proc.StandardError.ReadToEndAsync();
-
-            string resultJson = null;
-            string line;
-            while ((line = await proc.StandardOutput.ReadLineAsync()) != null)
-            {
-                if (line.StartsWith("GEOGENAI_PROGRESS:", StringComparison.Ordinal))
-                    onProgress?.Invoke(line["GEOGENAI_PROGRESS:".Length..]);
-                else if (line.StartsWith("GEOGENAI_RESULT:", StringComparison.Ordinal))
-                    resultJson = line["GEOGENAI_RESULT:".Length..];
-            }
-            string stderr = await errTask;
-            await proc.WaitForExitAsync();
-
-            if (string.IsNullOrWhiteSpace(resultJson))
-                return new() { new Result { Layer = "*", Ok = false,
-                    Error = "publish script failed: " + (string.IsNullOrWhiteSpace(stderr) ? "(no output)" : stderr.Trim()) } };
-
-            var results = new List<Result>();
-            using var doc = JsonDocument.Parse(resultJson.Trim());
-            foreach (var el in doc.RootElement.EnumerateArray())
-            {
-                var r = new Result
+                var line = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
+                var head = new TextBlock { FontFamily = Ui.Font, FontSize = 13, TextWrapping = TextWrapping.Wrap };
+                head.Inlines.Add(new System.Windows.Documents.Run(good ? "✓  " : "✗  ") { Foreground = good ? Ui.Good : Ui.Bad });
+                head.Inlines.Add(new System.Windows.Documents.Run(name) { Foreground = Ui.Text });
+                line.Children.Add(head);
+                string detail = good ? MetaToString(e) : Str(e, "error");
+                if (!string.IsNullOrWhiteSpace(detail))
+                    line.Children.Add(Ui.Label(detail, 11.5, muted: true, margin: new Thickness(22, 1, 0, 0)));
+                if (good && id != null)
                 {
-                    Layer = el.GetProperty("layer").GetString(),
-                    Ok = el.GetProperty("ok").GetBoolean(),
-                    Error = el.TryGetProperty("error", out var e) ? e.GetString() : null,
-                };
-                if (el.TryGetProperty("meta", out var m) && m.ValueKind == JsonValueKind.Object)
-                    r.Meta = MetaToString(m);
-                results.Add(r);
+                    string url = $"{portal}/home/item.html?id={id}";
+                    line.Children.Add(Ui.Link("Open the item", () => Ui.OpenUrl(url), 11.5, new Thickness(22, 1, 0, 0)));
+                    if (isMap) webMapId = id;
+                    else if (Str(e, "published_as") != "TILE") layerIds.Add(id);
+                }
+                panel.Children.Add(line);
             }
-            return results;
+
+            if (webMapId != null) Session.LastWebMapId = webMapId;
+            if (layerIds.Count > 0) Session.LastLayerItemIds = layerIds;
+            if (webMapId != null || layerIds.Count > 0)
+                panel.Children.Add(Ui.Label(
+                    (webMapId != null ? "The web map" : "These layers") +
+                    " will be filled in for you in Create Web App and Create Dashboard.",
+                    12, muted: true, margin: new Thickness(0, 6, 0, 0)));
+
+            AppRequest.Set("publish", JsonSerializer.Serialize(new
+            {
+                portal = ctx.PortalUrl, folder = choice.Folder, map = ctx.MapName, webmap_id = webMapId,
+                layer_item_ids = layerIds, results,
+            }));
+
+            var close = Ui.Primary("Close", 90);
+            panel.Children.Add(Ui.Buttons(close));
+            var window = Ui.Dialog(Title, panel, 520, 640);
+            close.Click += (_, _) => window.Close();
+            if (wasHidden)
+                Ui.Notify("Salah MCP — Publish finished", $"{ok} of {results.Count} published into \"{choice.Folder}\".");
+            window.ShowDialog();
         }
 
-        private static string MetaToString(JsonElement m)
+        private static string MetaToString(JsonElement e)
         {
+            if (!e.TryGetProperty("meta", out var m) || m.ValueKind != JsonValueKind.Object) return null;
             var parts = new List<string>();
             if (m.TryGetProperty("published_as", out var pa) && pa.ValueKind == JsonValueKind.String)
-                parts.Add(pa.GetString() switch { "TILE" => "Tile", "VECTOR_TILE" => "Vector Tile", _ => "Feature" });
+                parts.Add(pa.GetString() switch { "TILE" => "Tile layer", "VECTOR_TILE" => "Vector tile layer", _ => "Feature layer" });
             if (m.TryGetProperty("geometry", out var g) && g.ValueKind == JsonValueKind.String) parts.Add(g.GetString());
-            if (m.TryGetProperty("features", out var f) && f.ValueKind == JsonValueKind.Number) parts.Add($"{f.GetInt32()} features");
+            if (m.TryGetProperty("features", out var f) && f.ValueKind == JsonValueKind.Number) parts.Add($"{f.GetInt64():N0} features");
             if (m.TryGetProperty("fields", out var fl) && fl.ValueKind == JsonValueKind.Number) parts.Add($"{fl.GetInt32()} fields");
             if (m.TryGetProperty("crs", out var c) && c.ValueKind == JsonValueKind.String) parts.Add(c.GetString());
             if (m.TryGetProperty("title", out var t) && t.ValueKind == JsonValueKind.String) parts.Add(t.GetString());
@@ -415,86 +397,60 @@ namespace SalahAIBridge
             return string.Join(" · ", parts);
         }
 
-        private static string ResolveProPython()
-        {
-            string env = Environment.GetEnvironmentVariable("ARCGIS_PRO_PYTHON")
-                         ?? Environment.GetEnvironmentVariable("CLI_ANYTHING_ARCGIS_PYTHON");
-            if (!string.IsNullOrWhiteSpace(env) && File.Exists(env))
-                return env;
-
-            try
-            {
-                string exe = Process.GetCurrentProcess().MainModule?.FileName;
-                if (!string.IsNullOrEmpty(exe))
-                {
-                    string binDir = Path.GetDirectoryName(exe);
-                    string candidate = Path.Combine(binDir, "Python", "envs", "arcgispro-py3", "python.exe");
-                    if (File.Exists(candidate))
-                        return candidate;
-                }
-            }
-            catch { /* MainModule can be inaccessible; fall through */ }
-
-            return File.Exists(DefaultProPython) ? DefaultProPython : null;
-        }
-
-        private static SolidColorBrush Hex(string hex) =>
-            new((Color)ColorConverter.ConvertFromString(hex));
-
-        private sealed class Ctx
-        {
-            public string User, PortalUrl, ProjectPath;
-            public List<string> Layers = new();
-        }
-
-        private sealed class LayerSpec
-        {
-            public string Name;
-            public string Type = "FEATURE";   // FEATURE | TILE | VECTOR_TILE
-        }
-
-        private sealed class Choice
-        {
-            public List<LayerSpec> Layers = new();
-            public string Folder;
-            public bool MakeWebMap;
-        }
-
-        private sealed class Result
-        {
-            public string Layer, Error, Meta;
-            public bool Ok;
-        }
-
-        // arcpy sharing + (optional) ArcGIS API web map. Emits GEOGENAI_PROGRESS:<msg>
-        // lines for live status and one GEOGENAI_RESULT:<json> line at the end.
+        // arcpy sharing + (optional) ArcGIS API web map. Reads its request as JSON on stdin, prints
+        // SALAH_PROGRESS:<text> while it works and ONE SALAH_RESULT:<json> line at the end.
         private const string PublishScript =
 """
-import arcpy, os, sys, tempfile, json, time
+import json, os, re, shutil, sys, tempfile, time
 
-aprx_path = sys.argv[1]
-folder = sys.argv[2]
-make_webmap = sys.argv[3] == "1"
-# Remaining args are (name, type) pairs, so each layer can be its own type.
-_rest = sys.argv[4:]
+def emit(msg):
+    print("SALAH_PROGRESS:" + msg, flush=True)
+
+def finish(results, **extra):
+    data = {"results": results}
+    data.update(extra)
+    print("SALAH_RESULT:" + json.dumps({"ok": True, "data": data}), flush=True)
+
+def fail(message):
+    print("SALAH_RESULT:" + json.dumps({"ok": False, "error": message}), flush=True)
+    sys.exit(0)
+
+try:
+    request = json.loads(sys.stdin.read().lstrip(chr(0xFEFF)) or "{}")
+except Exception as exc:
+    fail("bad request: %s" % exc)
+
+aprx_path = request.get("aprx")
+map_name = request.get("map")
+folder = request.get("folder") or "Salah MCP"
+make_webmap = bool(request.get("make_webmap"))
+overwrite = bool(request.get("overwrite"))
 layer_specs = []
-for _i in range(0, len(_rest) - 1, 2):
-    _t = _rest[_i + 1].upper()
-    if _t not in ("FEATURE", "TILE", "VECTOR_TILE"):
-        _t = "FEATURE"
-    layer_specs.append((_rest[_i], _t))
+for spec in request.get("layers") or []:
+    kind = str(spec.get("type") or "FEATURE").upper()
+    if kind not in ("FEATURE", "TILE", "VECTOR_TILE"):
+        kind = "FEATURE"
+    layer_specs.append((spec.get("name"), kind, int(spec.get("occurrence") or 0)))
 
-# Smart, data-derived metadata lives in the installed package so it stays
-# testable (see pro/metadata.py). Fall back to a plain description if the
-# package isn't importable in this interpreter.
+emit("Starting ArcGIS Pro's Python...")
+import arcpy
+
+# Smart, data-derived metadata lives in the installed package so it stays testable (pro/metadata.py).
+# Fall back to a plain description if the package is not importable in this interpreter.
 try:
     from arcgis_pro_salah_mcp.pro import metadata as _meta
 except Exception:
     _meta = None
 
-def _op_layer(service, title, url, stype):
-    # Build the web map operational-layer entry for the published service type.
+ITEM_ID = re.compile(r"\b[0-9a-f]{32}\b")
+# what a re-publish may remove: hosted layers and their packages, never a web map, an app or a document
+REPLACEABLE = {"Feature Service", "Vector Tile Service", "Map Service", "Service Definition",
+               "Vector Tile Package", "Tile Package"}
+
+def _op_layer(service, title, url, stype, item_id=None):
     base = {"id": service, "title": title, "visibility": True}
+    if item_id:
+        base["itemId"] = item_id
     u = url.rstrip("/")
     if stype == "TILE":
         base.update(layerType="ArcGISTiledMapServiceLayer", url=u)
@@ -513,38 +469,51 @@ def _describe(name, shape, all_fields, count, sr):
     flist = ", ".join(data_fields[:25]) + ("..." if len(data_fields) > 25 else "")
     summary = "%s layer - %d features - %d fields" % (shape, count, len(data_fields))
     description = ("%s feature layer with %d features and %d attribute fields (CRS: %s). "
-                  "Fields: %s. Published from ArcGIS Pro by Salah MCP." %
-                  (shape, count, len(data_fields), sr, flist))
+                   "Fields: %s. Published from ArcGIS Pro by Salah MCP." %
+                   (shape, count, len(data_fields), sr, flist))
     tags = ["Salah MCP", shape] + [w for w in name.replace("_", " ").split() if len(w) > 2]
     return summary, description, tags, None
 
-def emit(msg):
-    print("GEOGENAI_PROGRESS:" + msg, flush=True)
-
-# Lazily opened (and cached) ArcGIS API connection to the signed-in Pro portal,
-# shared by the vector-tile overwrite step and the web-map builder below.
+# The ArcGIS API connection to the portal ArcGIS Pro is signed in to: opened only when it is needed
+# (importing arcgis takes many seconds), then shared.
 _GIS = None
 def _gis():
     global _GIS
     if _GIS is None:
+        emit("Connecting to the portal...")
         from arcgis.gis import GIS
         _GIS = GIS("pro")
     return _GIS
 
+def _mine(service, types=None):
+    gis = _gis()
+    me = gis.users.me.username
+    hits = gis.content.search('title:"%s" AND owner:%s' % (service, me), max_items=25)
+    return [it for it in hits if it.title == service and (types is None or it.type in types)]
+
 def _delete_existing(service):
-    # Vector tile / scene layers can't overwrite via a draft property, so emulate
-    # the requested overwrite: remove any same-named items we own before republish.
-    try:
-        gis = _gis()
-        me = gis.users.me.username
-        for it in gis.content.search('title:"%s" AND owner:%s' % (service, me), max_items=25):
-            if it.title == service:
-                try:
-                    it.delete()
-                except Exception:
-                    pass
-    except Exception:
-        pass
+    # Tile and vector tile drafts cannot overwrite, so the old hosted layer of that name is removed first.
+    # Only hosted layers and their packages: an item of another type that happens to share the title stays.
+    removed = []
+    for it in _mine(service, REPLACEABLE):
+        try:
+            it.protect(False)
+        except Exception:
+            pass
+        try:
+            if it.delete():
+                removed.append(it.type)
+        except Exception:
+            pass
+    return removed
+
+def _exists_hint(error, name):
+    # ERROR 001398 "Service name ... already exists": the user did not ask to replace it, so it was left alone.
+    low = str(error).lower()
+    if "already exist" in low or "001398" in low:
+        return ("A layer named '%s' is already in your content, so it was not published. Tick \"Replace items of "
+                "the same name that I already own\" to replace it, or rename the layer." % name)
+    return str(error).strip()
 
 results = []
 published = []
@@ -552,144 +521,168 @@ published = []
 try:
     aprx = arcpy.mp.ArcGISProject(aprx_path)
 except Exception as e:
-    print("GEOGENAI_RESULT:" + json.dumps([{"layer": "*", "ok": False, "error": "open project: " + str(e)}]), flush=True)
-    sys.exit(0)
+    fail("The project could not be opened: %s" % e)
 
-tmp = tempfile.mkdtemp()
-total = len(layer_specs)
-for i, (name, layer_type) in enumerate(layer_specs, 1):
-    try:
-        emit("[%d/%d] Reading '%s'..." % (i, total, name))
-        found = None
-        for m in aprx.listMaps():
-            for l in m.listLayers():
-                if l.name == name and getattr(l, "isFeatureLayer", False):
-                    found = (m, l)
-                    break
-            if found:
-                break
-        if found is None:
-            results.append({"layer": name, "ok": False, "error": "feature layer not found"})
-            continue
-        the_map, lyr = found
+maps = [m for m in aprx.listMaps() if m.name == map_name] if map_name else aprx.listMaps()
+if not maps:
+    fail("The map '%s' is not in the saved project. Save the project and publish again." % map_name)
+the_map = maps[0]
 
-        # --- smart, data-derived metadata (detects what the layer is) ---
-        meta = {}
-        summary = "Published by Salah MCP"
-        description = "Published from ArcGIS Pro by Salah MCP."
-        tags = ["Salah MCP"]
-        theme_label = None
+tmp = tempfile.mkdtemp(prefix="salah_mcp_publish_")
+try:
+    total = len(layer_specs)
+    for i, (name, layer_type, occurrence) in enumerate(layer_specs, 1):
         try:
-            src = lyr.dataSource
-            desc = arcpy.Describe(src)
-            shape = getattr(desc, "shapeType", "Feature")
-            sr = getattr(getattr(desc, "spatialReference", None), "name", "Unknown")
-            count = int(arcpy.management.GetCount(src)[0])
-            all_fields = [f.name for f in arcpy.ListFields(src)]
-            data_fields = [f.name for f in arcpy.ListFields(src) if f.type not in ("Geometry", "OID")]
-            summary, description, tags, theme_label = _describe(name, shape, all_fields, count, sr)
-            meta = {"published_as": layer_type, "geometry": shape, "features": count,
-                    "fields": len(data_fields), "crs": sr, "theme": theme_label}
-        except Exception as me:
-            meta = {"error": str(me)}
+            emit("[%d/%d] Reading '%s'..." % (i, total, name))
+            same = [l for l in the_map.listLayers() if l.name == name and getattr(l, "isFeatureLayer", False)]
+            if not same:
+                results.append({"layer": name, "ok": False,
+                                "error": "This layer is not in the saved map '%s'." % the_map.name})
+                continue
+            lyr = same[min(occurrence, len(same) - 1)]
 
-        service = "".join(c if (c.isalnum() or c == "_") else "_" for c in name)
-        emit("[%d/%d] Staging '%s' as %s..." % (i, total, name, layer_type))
-        try:
-            draft = the_map.getWebLayerSharingDraft("HOSTING_SERVER", layer_type, service, [lyr])
-        except TypeError:
-            # Some service types build from the whole map (no per-layer list).
-            draft = the_map.getWebLayerSharingDraft("HOSTING_SERVER", layer_type, service)
-        for attr, val in (("portalFolder", folder),
-                          ("summary", summary), ("tags", ", ".join(dict.fromkeys(tags))),
-                          ("description", description)):
+            # --- data-derived metadata (what the layer is) ---
+            meta = {"published_as": layer_type}
+            summary = "Published by Salah MCP"
+            description = "Published from ArcGIS Pro by Salah MCP."
+            tags = ["Salah MCP"]
+            theme_label = None
             try:
-                setattr(draft, attr, val)
-            except Exception:
-                pass
-        # overwriteExistingService is valid ONLY for Feature drafts. The attribute
-        # is present on the other draft types too (so hasattr can't distinguish
-        # them), but Publish rejects it for Tile/Vector Tile/Scene with
-        # "check input parameters: 'overwriteExistingService'". Gate strictly by
-        # type; the non-Feature types are overwritten via _delete_existing instead.
-        if layer_type == "FEATURE":
-            try:
-                draft.overwriteExistingService = True
-            except Exception:
-                pass
-        # Feature and (raster) Tile drafts export a service definition, then
-        # stage + upload it. Vector tile drafts (_VectorTileSharingDraft) have no
-        # exportToSDDraft — they publish in a single step via arcpy.sharing.Publish,
-        # which builds the vector tile layer (and its associated feature layer) and
-        # honours the portalFolder set above.
-        if hasattr(draft, "exportToSDDraft"):
-            sddraft = os.path.join(tmp, service + ".sddraft")
-            sd = os.path.join(tmp, service + ".sd")
-            draft.exportToSDDraft(sddraft)
-            arcpy.server.StageService(sddraft, sd)
-            emit("[%d/%d] Uploading '%s' to ArcGIS Online..." % (i, total, name))
-            arcpy.server.UploadServiceDefinition(sd, "My Hosted Services")
-        else:
-            emit("[%d/%d] Publishing '%s' as %s..." % (i, total, name, layer_type))
-            import arcpy.sharing
-            # No overwrite flag for these drafts — clear any prior same-named
-            # items first so a re-publish doesn't collide with itself.
-            _delete_existing(service)
-            arcpy.sharing.Publish(draft)
-        published.append({"name": name, "service": service, "theme": theme_label, "type": layer_type})
-        results.append({"layer": name, "ok": True, "meta": meta})
-    except Exception as e:
-        results.append({"layer": name, "ok": False, "error": str(e)})
+                src = lyr.dataSource
+                desc = arcpy.Describe(src)
+                shape = getattr(desc, "shapeType", "Feature")
+                sr = getattr(getattr(desc, "spatialReference", None), "name", "Unknown")
+                count = int(arcpy.management.GetCount(src)[0])
+                fields = arcpy.ListFields(src)
+                all_fields = [f.name for f in fields]
+                data_fields = [f.name for f in fields if f.type not in ("Geometry", "OID")]
+                summary, description, tags, theme_label = _describe(name, shape, all_fields, count, sr)
+                meta.update({"geometry": shape, "features": count, "fields": len(data_fields), "crs": sr,
+                             "theme": theme_label})
+            except Exception as me:
+                meta["metadata_error"] = str(me)
 
-if make_webmap and published:
-    try:
-        emit("Creating web map...")
-        gis = _gis()
-        me = gis.users.me.username
-        try:
-            gis.content.create_folder(folder)
-        except Exception:
-            pass
-        op_layers = []
-        for p in published:
-            item = None
-            for _ in range(6):
-                hits = gis.content.search('title:"%s" AND owner:%s' % (p["service"], me), max_items=10)
-                item = next((it for it in hits if it.title == p["service"]), None)
-                if item:
-                    break
-                time.sleep(2)
-            if item and item.url:
-                op_layers.append(_op_layer(p["service"], p["name"], item.url, p["type"]))
-        if op_layers:
-            webmap_json = {
-                "operationalLayers": op_layers,
-                "baseMap": {"title": "Topographic", "baseMapLayers": [
-                    {"id": "basemap", "layerType": "ArcGISTiledMapServiceLayer",
-                     "url": "https://services.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer"}]},
-                "spatialReference": {"wkid": 102100, "latestWkid": 3857},
-                "version": "2.27"
-            }
-            layer_infos = [{"name": p["name"], "theme_label": p.get("theme")} for p in published]
-            wm_title = folder + " Web Map"
-            if _meta is not None:
-                wm_desc = _meta.build_webmap_description(layer_infos, wm_title)
+            service = "".join(c if (c.isalnum() or c == "_") else "_" for c in name).strip("_") or "layer_%d" % i
+            emit("[%d/%d] Preparing '%s' as %s..." % (i, total, name, layer_type.replace("_", " ").lower()))
+            try:
+                draft = the_map.getWebLayerSharingDraft("HOSTING_SERVER", layer_type, service, [lyr])
+            except TypeError:
+                # Some service types build from the whole map (no per-layer list).
+                draft = the_map.getWebLayerSharingDraft("HOSTING_SERVER", layer_type, service)
+            for attr, val in (("portalFolder", folder), ("summary", summary),
+                              ("tags", ", ".join(dict.fromkeys(tags))), ("description", description)):
+                try:
+                    setattr(draft, attr, val)
+                except Exception:
+                    pass
+            # overwriteExistingService is valid ONLY for Feature drafts. The attribute exists on the other
+            # draft types too (so hasattr cannot tell them apart), but Publish rejects it for Tile / Vector
+            # Tile with "check input parameters: 'overwriteExistingService'". Those are replaced by removing
+            # the old hosted layer first, and only when the user asked for it.
+            if layer_type == "FEATURE":
+                try:
+                    draft.overwriteExistingService = overwrite
+                except Exception:
+                    pass
+            elif overwrite:
+                removed = _delete_existing(service)
+                if removed:
+                    meta["replaced"] = removed
+
+            item_id = None
+            if hasattr(draft, "exportToSDDraft"):
+                sddraft = os.path.join(tmp, service + ".sddraft")
+                sd = os.path.join(tmp, service + ".sd")
+                draft.exportToSDDraft(sddraft)
+                arcpy.server.StageService(sddraft, sd)
+                emit("[%d/%d] Uploading '%s' to the portal..." % (i, total, name))
+                uploaded = arcpy.server.UploadServiceDefinition(sd, "My Hosted Services")
+                try:
+                    outputs = [str(uploaded.getOutput(k)) for k in range(uploaded.outputCount)]
+                    # the hosted layer's item id is reported after the two service URLs
+                    ids = [m for o in outputs[2:] for m in ITEM_ID.findall(o)]
+                    item_id = ids[0] if ids else None
+                except Exception:
+                    item_id = None
             else:
-                wm_desc = ("Web map of " + ", ".join(p["name"] for p in published) +
-                           ". Created from ArcGIS Pro by Salah MCP.")
-            snippet = ("Web map of " + ", ".join(p["name"] for p in published))[:250]
-            props = {"title": wm_title, "type": "Web Map",
-                     "text": json.dumps(webmap_json), "tags": "Salah MCP",
-                     "snippet": snippet, "description": wm_desc}
-            gis.content.add(props, folder=folder)
-            results.append({"layer": "(web map)", "ok": True,
-                            "meta": {"title": props["title"], "layers": len(op_layers)}})
-        else:
-            results.append({"layer": "(web map)", "ok": False, "error": "no published items found yet"})
-    except Exception as e:
-        results.append({"layer": "(web map)", "ok": False, "error": "web map: " + str(e)})
+                # Vector tile drafts have no exportToSDDraft: they publish in one step.
+                emit("[%d/%d] Publishing '%s' as a vector tile layer..." % (i, total, name))
+                import arcpy.sharing
+                arcpy.sharing.Publish(draft)
+            published.append({"name": name, "service": service, "theme": theme_label, "type": layer_type,
+                              "item_id": item_id, "index": len(results)})
+            results.append({"layer": name, "ok": True, "meta": meta, "item_id": item_id,
+                            "published_as": layer_type, "service": service})
+        except Exception as e:
+            results.append({"layer": name, "ok": False, "error": _exists_hint(e, name)})
 
-print("GEOGENAI_RESULT:" + json.dumps(results), flush=True)
+    if make_webmap and published:
+        try:
+            emit("Creating the web map...")
+            gis = _gis()
+            op_layers = []
+            for p in published:
+                item = None
+                for _ in range(6):
+                    if p.get("item_id"):
+                        try:
+                            item = gis.content.get(p["item_id"])
+                        except Exception:
+                            item = None
+                    if item is None:
+                        hits = _mine(p["service"])
+                        want = {"FEATURE": "Feature Service", "TILE": "Map Service", "VECTOR_TILE": "Vector Tile Service"}[p["type"]]
+                        item = next((it for it in hits if it.type == want), None) or next(iter(hits), None)
+                    if item is not None and item.url:
+                        break
+                    time.sleep(2)
+                if item is not None and item.url:
+                    op_layers.append(_op_layer(p["service"], p["name"], item.url, p["type"], item.id))
+                    results[p["index"]]["item_id"] = item.id
+            if op_layers:
+                webmap_json = {
+                    "operationalLayers": op_layers,
+                    "baseMap": {"title": "Topographic", "baseMapLayers": [
+                        {"id": "basemap", "layerType": "ArcGISTiledMapServiceLayer",
+                         "url": "https://services.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer"}]},
+                    "spatialReference": {"wkid": 102100, "latestWkid": 3857},
+                    "version": "2.27",
+                }
+                layer_infos = [{"name": p["name"], "theme_label": p.get("theme")} for p in published]
+                wm_title = folder + " Web Map"
+                if _meta is not None:
+                    wm_desc = _meta.build_webmap_description(layer_infos, wm_title)
+                else:
+                    wm_desc = ("Web map of " + ", ".join(p["name"] for p in published) +
+                               ". Created from ArcGIS Pro by Salah MCP.")
+                snippet = ("Web map of " + ", ".join(p["name"] for p in published))[:250]
+                try:
+                    # the current API (ContentManager.add and create_folder are deprecated in arcgis 2.4)
+                    from arcgis.gis import ItemProperties
+                    target = gis.content.folders.get(folder) or gis.content.folders.create(folder, exist_ok=True)
+                    props = ItemProperties(title=wm_title, item_type="Web Map", tags=["Salah MCP"],
+                                           snippet=snippet, description=wm_desc)
+                    new_item = target.add(props, text=json.dumps(webmap_json)).result()
+                except Exception:
+                    try:
+                        gis.content.create_folder(folder)
+                    except Exception:
+                        pass
+                    new_item = gis.content.add({"title": wm_title, "type": "Web Map", "text": json.dumps(webmap_json),
+                                                "tags": "Salah MCP", "snippet": snippet, "description": wm_desc},
+                                               folder=folder)
+                results.append({"layer": wm_title, "kind": "webmap", "ok": True, "item_id": new_item.id,
+                                "meta": {"layers": len(op_layers)}})
+            else:
+                results.append({"layer": "Web map", "kind": "webmap", "ok": False,
+                                "error": "The published layers were not ready in the portal yet. Create the web "
+                                         "map from them in a minute."})
+        except Exception as e:
+            results.append({"layer": "Web map", "kind": "webmap", "ok": False, "error": "web map: " + str(e)})
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)      # the staged copies of the data do not pile up in %TEMP%
+
+finish(results, folder=folder)
 """;
     }
 }

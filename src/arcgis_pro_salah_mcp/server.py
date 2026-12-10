@@ -44,6 +44,7 @@ from .pro import unet as pro_unet
 from .pro import toolbox as pro_toolbox
 from .pro import modelbuilder as pro_modelbuilder
 from .pro import symbology as pro_symbology_mod
+from .pro import layout as pro_layout_mod
 from .pro import dl_notebooks as pro_dl
 from .pro import egdb as pro_egdb
 from .live import ops as live
@@ -71,6 +72,8 @@ pro_pipeline, and run several tools of any layer in ONE call with pro_batch ({{c
 along). Anything long (geodatabases, maintenance, training, exports, clones) -> background=true, then poll
 pro_server(action="job", job_id=...).
 code="confirm_required": show the preview to the user, ask, then repeat with confirm=true.
+A map to print or hand over: pro_layout (title, legend, scale bar, credits laid out for you) - do not write
+arcpy.mp layout code by hand. It returns a preview image: look at it.
 Playbooks: pro_server(action="guide", topic=...) - workflow, performance, portal-users, portal-layers, gotchas,
 safety, egdb, ... (no topic lists them; also served as resources arcgis://guide/<topic>).
 If you are not 100% sure of an arcgis API, call portal_api(action="doc") before portal_python.
@@ -216,6 +219,31 @@ def pro_export(out_path: str, dataset: str | None = None, aprx_path: str = "CURR
         "image": lambda: _need(layout_name=layout_name) or pro.export_image(aprx_path, layout_name, out_path, dpi or 150),
         "map_series": lambda: _need(layout_name=layout_name) or pro.export_map_series(aprx_path, layout_name, out_path),
     })
+
+
+def _with_preview(result: Any) -> Any:
+    """[result, image] when the op exported a preview, so the model can look at what it made."""
+    path = ((result.get("data") or {}).get("preview") if isinstance(result, dict) else None)
+    if not path or not os.path.isfile(path):
+        return result
+    from mcp.server.fastmcp import Image
+
+    return [result, Image(path=path)]
+
+
+@mcp.tool()
+def pro_layout(action: str = "create", title: str | None = None, template: str = "panel", aprx_path: str = "CURRENT",
+               map_name: str | None = None, subtitle: str | None = None, description: str | None = None,
+               sources: str | None = None, author: str | None = None, legend_labels: dict | None = None,
+               page: str = "A4", orientation: str = "auto", export: str | None = None, options: dict | None = None,
+               preview: bool = True) -> dict:
+    """Print layout laid out like a cartographer's, in ONE call - use this, never hand-written arcpy.mp layout code. create: builds it from a map (inside the OPEN ArcGIS Pro session when aprx_path is CURRENT or the open project, else in that .aprx) and returns notes on what still looks unfinished plus a preview image: look at it, fix the notes, call again with options.overwrite=true | options: templates, pages, every option. template: panel (map beside a panel with title, text, legend, locator map, scale, credits; the default) | title_bar (full-bleed map over a title band, legend and scale in cards) | title_block (framed sheet with a ruled strip: locator, title, scale, coordinate system, date, author) | minimal (full-bleed map, floating cards). title = what, where, when ('Land use in East Cairo, 2026'; never 'Map of ...'). legend_labels={layer: printed name} replaces raw dataset names. export='C:/maps/x.pdf' (pdf png jpg svg tif). options={legend: [layers]|false, legend_title, extent: 'layers'|'view'|layer|bookmark|[xmin,ymin,xmax,ymax], scale, theme: 'dark', accent: '#RRGGBB', inset, scale_bar, north_arrow, organization, date, logo, language: 'ar', name, overwrite, dpi}. page: A5..A0, Letter, Tabloid, ANSI C-E, Arch D/E, Slide (16:9) or 'WxH' in mm."""
+    return _with_preview(_dispatch("pro_layout", action, {
+        "create": lambda: pro_layout_mod.create_layout(aprx_path, title, template, page, orientation, map_name,
+                                                       subtitle, description, sources, author, legend_labels,
+                                                       export, options, preview),
+        "options": pro_layout_mod.layout_options,
+    }))
 
 
 @mcp.tool()
@@ -778,21 +806,21 @@ def live_ping() -> dict:
 def live_map(action: str = "layers", map_name: str | None = None, layer: str | None = None, selection: bool = False,
              where: str | None = None, fields: list[str] | None = None, limit: int = 10, path: str | None = None,
              method: str = "new") -> dict:
-    """The open Pro session's map: layers (active or map_name) | query (rows from layer: where, fields, limit) | zoom (to layer, or its selection) | add_layer (dataset path from disk; refused in read-only mode) | selection (what the user selected: count + object ids per layer; with layer also its selected rows) | select (layer + where; method new|add|remove|and) | clear_selection (layer, or the whole map). The selection actions need add-in 0.1.7+."""
+    """The open Pro session's map (the active one, or map_name): layers | query (rows from layer: where, fields, limit) | zoom (to layer of any type, or its selection) | add_layer (dataset path from disk; refused in read-only mode) | selection (what the user selected: count + object ids per layer; with layer also its selected rows) | select (layer + where; method new|add|remove|and) | clear_selection (layer, or the whole map). Two layers of one name are refused: pass the layer's path ('Group/Layer') from layers."""
     return _dispatch("live_map", action, {
         "selection": lambda: live.live_selection("get", layer, None, "new", fields, limit, map_name),
         "select": lambda: _need(layer=layer) or live.live_selection("select", layer, where, method, None, limit, map_name),
         "clear_selection": lambda: live.live_selection("clear", layer, None, "new", None, limit, map_name),
         "layers": lambda: live.live_list_layers(map_name),
-        "query": lambda: _need(layer=layer) or live.live_query(layer, where, fields, limit),
-        "zoom": lambda: _need(layer=layer) or live.live_zoom_to(layer, selection),
-        "add_layer": lambda: _need(path=path) or live.live_add_layer(path),
+        "query": lambda: _need(layer=layer) or live.live_query(layer, where, fields, limit, map_name),
+        "zoom": lambda: _need(layer=layer) or live.live_zoom_to(layer, selection, map_name),
+        "add_layer": lambda: _need(path=path) or live.live_add_layer(path, map_name),
     })
 
 
 @mcp.tool()
 def live_run_gp(tool: str, args: list[Any] | None = None, kwargs: dict | None = None, confirm: bool = False) -> dict:
-    """Run a geoprocessing tool LIVE inside Pro; output is added to the active map. Destructive: pass confirm=True (refused in read-only mode). Needs add-in 0.1.7+ (0.1.6 failed for every tool)."""
+    """Run a geoprocessing tool LIVE inside Pro; output is added to the active map. args = the tool's parameters in order (a list for a multivalue parameter); kwargs = geoprocessing ENVIRONMENTS (e.g. outputCoordinateSystem), not named parameters. Destructive: pass confirm=True (refused in read-only mode)."""
     return live.live_run_gp(tool, args, kwargs, confirm)
 
 
@@ -826,14 +854,14 @@ def live_edit(action: str = "features", layer: str | None = None, adds: list[dic
 
 
 @mcp.tool()
-def live_export_layout(layout: str, out_path: str, dpi: int = 300) -> dict:
-    """Export a layout from the open Pro session to a PDF (refused in read-only mode)."""
+def live_export_layout(layout: str, out_path: str, dpi: int | None = None) -> dict:
+    """Export a layout of the open Pro session; the format follows out_path: .pdf (300 dpi) | .png .jpg .tif .svg (200 dpi). Full path required; refused in read-only mode. To MAKE a layout use pro_layout."""
     return live.live_export_layout(layout, out_path, dpi)
 
 
 @mcp.tool()
 def live_get_request(clear: bool = False) -> dict:
-    """Fetch what the user queued from the Salah MCP ribbon (Create Web App prompt / Publish). clear=True consumes it."""
+    """What the user last did from the Salah MCP ribbon, to carry on from it: kind = publish | web_app | dashboard | deploy; text = JSON with the published item ids, the generated folder and preview address, or the repository and live address. clear=True consumes it."""
     return live.live_get_request(clear)
 
 
@@ -1144,6 +1172,8 @@ def _invoke(name: str, arguments: dict) -> dict:
     started = time.perf_counter()
     try:
         result = arcpy_thread.run(fn, **arguments) if _runs_on_arcpy(name) else fn(**arguments)
+        if isinstance(result, list):  # a result with a preview image: a batch carries the result only
+            result = next((r for r in result if isinstance(r, dict)), _err("no result", code="call_failed"))
     except Exception as exc:  # noqa: BLE001 - bad arguments (TypeError) and the like
         result = _err(f"{type(exc).__name__}: {exc}", code="call_failed")
     return {"tool": name, "ok": bool(isinstance(result, dict) and result.get("ok", True)),
@@ -1464,8 +1494,9 @@ def explore_arcgis_api(task: str) -> str:
 # The module-level functions are untouched (tests and callers use them directly); only the registered
 # Tool objects change. _ORIGINAL_FN keeps the sync functions for pro_batch.
 # ---------------------------------------------------------------------------
+# pro_layout decides for itself: the open project is built inside Pro (HTTP), any other on the arcpy thread.
 _NOT_ARCPY = {"pro_dl_notebook", "pro_create_python_toolbox", "pro_toolbox_info", "pro_create_model",
-              "pro_server", "pro_batch"}
+              "pro_server", "pro_batch", "pro_layout"}
 _ORIGINAL_FN: dict[str, Any] = {}
 
 

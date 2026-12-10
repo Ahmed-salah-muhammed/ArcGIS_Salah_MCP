@@ -4,39 +4,50 @@ using System.Collections.Generic;
 namespace SalahAIBridge
 {
     /// <summary>
-    /// The last high-level request the user queued from the ribbon — a Create Web
-    /// App prompt or a Publish request. The MCP server fetches it via the
-    /// <c>get_request</c> bridge command so Claude / Antigravity can act on it.
-    /// In-process only; not persisted. This is how a button "bridges to" the agent:
-    /// MCP is client→server, so the add-in cannot call the agent; instead it parks
-    /// the request here and the agent picks it up on its next poll.
+    /// What the user last did from the ribbon, for the assistant to pick up: MCP is client→server, so the
+    /// add-in cannot call the agent; it parks a note here and the agent reads it with the
+    /// <c>get_request</c> bridge command (<c>live_get_request</c>). Every ribbon action that produces
+    /// something writes one: Publish (the items and their ids), Create Web App / Create Dashboard (the
+    /// folder and the preview address) and Deploy Web App (the repository and the live address) — so
+    /// "deploy what I just published" works without the user copying ids by hand.
+    /// In-process only; not persisted. One immutable note, swapped under a lock: it is written from the UI
+    /// thread and read from the listener's worker threads.
     /// </summary>
     internal static class AppRequest
     {
-        public static string Kind { get; private set; }       // "web_app" | "publish"
-        public static string Text { get; private set; }       // the user's prompt / details
-        public static DateTime? CreatedAt { get; private set; }
+        private sealed record Note(string Kind, string Text, DateTime CreatedAt);
 
+        private static readonly object Gate = new();
+        private static Note _note;
+
+        /// <param name="kind">publish | web_app | dashboard | deploy</param>
+        /// <param name="text">a short JSON document describing the result</param>
         public static void Set(string kind, string text)
         {
-            Kind = kind;
-            Text = text;
-            CreatedAt = DateTime.Now;
+            lock (Gate) _note = new Note(kind, text, DateTime.Now);
         }
 
         public static void Clear()
         {
-            Kind = null;
-            Text = null;
-            CreatedAt = null;
+            lock (Gate) _note = null;
         }
 
-        public static Dictionary<string, object> Snapshot() => new()
+        /// <summary>The note as the reply of <c>get_request</c>; <paramref name="clear"/> consumes it atomically.</summary>
+        public static Dictionary<string, object> Snapshot(bool clear = false)
         {
-            ["pending"] = CreatedAt != null,
-            ["kind"] = Kind,
-            ["text"] = Text,
-            ["created_at"] = CreatedAt?.ToString("o"),
-        };
+            Note note;
+            lock (Gate)
+            {
+                note = _note;
+                if (clear) _note = null;
+            }
+            return new Dictionary<string, object>
+            {
+                ["pending"] = note != null,
+                ["kind"] = note?.Kind,
+                ["text"] = note?.Text,
+                ["created_at"] = note?.CreatedAt.ToString("o"),
+            };
+        }
     }
 }

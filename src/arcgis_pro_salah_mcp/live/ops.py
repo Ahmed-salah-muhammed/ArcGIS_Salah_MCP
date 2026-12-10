@@ -27,9 +27,9 @@ def live_list_layers(map_name: str | None = None) -> dict:
 
 
 @guard
-def live_zoom_to(layer: str, selection: bool = False) -> dict:
-    """Zoom the active view to a layer (or its current selection)."""
-    return client.post("zoom_to", {"layer": layer, "selection": selection})
+def live_zoom_to(layer: str, selection: bool = False, map_name: str | None = None) -> dict:
+    """Zoom a view of the map to a layer of any type (or to its current selection)."""
+    return client.post("zoom_to", {"layer": layer, "selection": selection, "map": map_name})
 
 
 @guard
@@ -38,11 +38,12 @@ def live_query(
     where: str | None = None,
     fields: list[str] | None = None,
     limit: int = 10,
+    map_name: str | None = None,
 ) -> dict:
-    """Read attribute rows from a layer in the open session."""
+    """Read attribute rows from a layer in the open session (the active map, or ``map_name``)."""
     return client.post(
         "query",
-        {"layer": layer, "where": where, "fields": fields, "limit": limit},
+        {"layer": layer, "where": where, "fields": fields, "limit": limit, "map": map_name},
     )
 
 
@@ -55,7 +56,9 @@ def live_run_gp(
 ) -> dict:
     """Run a geoprocessing tool live; the output is added to the active map.
 
-    Destructive: blocked in read-only mode and requires ``confirm=True``.
+    ``args`` are the tool's parameters in order (a list is a multivalue parameter, add-in 0.1.8+);
+    ``kwargs`` are geoprocessing ENVIRONMENT overrides such as ``{"outputCoordinateSystem": ...}``, not
+    named tool parameters. Destructive: blocked in read-only mode and requires ``confirm=True``.
     """
     blocked = policy.check("run_gp", confirm)
     if blocked:
@@ -68,33 +71,35 @@ def live_run_gp(
 
 
 @guard
-def live_add_layer(path: str) -> dict:
-    """Add a dataset from disk to the active map of the open session."""
+def live_add_layer(path: str, map_name: str | None = None) -> dict:
+    """Add a dataset from disk to the active (or named) map of the open session."""
     blocked = policy.check("add_layer")
     if blocked:
         return blocked
-    return client.post("add_layer", {"path": path})
+    return client.post("add_layer", {"path": path, "map": map_name})
 
 
 @guard
-def live_export_layout(layout: str, out_path: str, dpi: int = 300) -> dict:
-    """Export a layout from the open session to a PDF."""
+def live_export_layout(layout: str, out_path: str, dpi: int | None = None) -> dict:
+    """Export a layout from the open session. The format follows the extension of ``out_path``:
+    .pdf (300 dpi unless given), .png / .jpg / .tif / .svg (200 dpi; add-in 0.1.8+, older ones write PDF only)."""
     blocked = policy.check("export_layout")
     if blocked:
         return blocked
-    return client.post(
-        "export_layout",
-        {"layout": layout, "out_path": out_path, "dpi": dpi},
-    )
+    params: dict = {"layout": layout, "out_path": out_path}
+    if dpi:
+        params["dpi"] = dpi
+    return client.post("export_layout", params, timeout=300)   # a large sheet at 300 dpi takes a while
 
 
 @guard
 def live_get_request(clear: bool = False) -> dict:
-    """Fetch the request the user queued from the Salah MCP ribbon.
+    """What the user last did from the Salah MCP ribbon, to carry on from it.
 
-    Returns ``{pending, kind, text, created_at}`` where ``kind`` is ``web_app`` or
-    ``publish`` and ``text`` is what the user typed / the publish details. Pass
-    ``clear=True`` to consume it once handled.
+    Returns ``{pending, kind, text, created_at}``: ``kind`` is ``publish`` | ``web_app`` | ``dashboard`` |
+    ``deploy`` and ``text`` is a JSON document (item ids of what was published, the folder and preview
+    address of a generated app, the repository and live address of a deployment). Written by add-in
+    0.1.8+; ``clear=True`` consumes it.
     """
     return client.post("get_request", {"clear": clear})
 

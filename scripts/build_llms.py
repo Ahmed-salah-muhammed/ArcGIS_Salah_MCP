@@ -154,7 +154,9 @@ def main() -> None:
 
 ## Docs
 
-- [README](README.md): install, MCP client setup (Claude Desktop, Google Antigravity), the ribbon, every toolset with examples, troubleshooting
+- [README](README.md): what it does, install (server + add-in from the releases), MCP client setup, the ribbon, working in the open Pro session, toolsets at a glance
+- [docs/TOOLS.md](docs/TOOLS.md): every toolset and tool; [docs/GEOAI.md](docs/GEOAI.md), [docs/UTILITY_NETWORK.md](docs/UTILITY_NETWORK.md), [docs/ENTERPRISE_GEODATABASE.md](docs/ENTERPRISE_GEODATABASE.md): the three long guides
+- [docs/CONFIGURATION.md](docs/CONFIGURATION.md), [docs/PERFORMANCE.md](docs/PERFORMANCE.md), [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md), [docs/RIBBON.md](docs/RIBBON.md), [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)
 - [llms-full.txt](llms-full.txt): this file plus workflows, verified pitfalls, configuration and the complete tool reference
 - [CLAUDE.md](CLAUDE.md): architecture and verified facts for contributors (threading, portal, enterprise geodatabase, toolbox authoring)
 - [Playbooks](src/arcgis_pro_salah_mcp/guides/): served by `pro_server action=guide` and as `arcgis://guide/<topic>`

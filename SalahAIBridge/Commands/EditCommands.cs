@@ -35,6 +35,9 @@ namespace SalahAIBridge.Commands
             var steps = new List<string>();
 
             if (Project.Current == null) throw new InvalidOperationException("No project is open.");
+            // Is the layer there, and only once? Said before anything is switched on in the project.
+            await QueuedTask.Run(() =>
+                EditUtil.FindMember(MapUtil.ResolveMap(ParamUtil.GetString(@params, "map")), layerName));
             if (!Project.Current.IsEditingEnabled)
             {
                 // Pro's option "Enable and disable editing from the Edit tab": turn editing on like the button does.
@@ -101,12 +104,16 @@ namespace SalahAIBridge.Commands
                 };
             });
 
+            bool saved = false;
             if (save)
             {
-                await Project.Current.SaveEditsAsync();
-                steps.Add("saved the edit session");
+                // SaveEditsAsync answers false when Pro could not save (a lost lock, a failed attribute rule):
+                // the reply used to say saved = true whatever it answered.
+                saved = await Project.Current.SaveEditsAsync();
+                steps.Add(saved ? "saved the edit session"
+                                : "ArcGIS Pro could NOT save the edit session; the edits are still pending");
             }
-            result["saved"] = save;
+            result["saved"] = saved;
             result["has_unsaved_edits"] = Project.Current.HasEdits;
             result["steps"] = steps;
             return result;
@@ -130,8 +137,15 @@ namespace SalahAIBridge.Commands
             switch (action)
             {
                 case "status": break;
-                case "save": await Project.Current.SaveEditsAsync(); break;
-                case "discard": await Project.Current.DiscardEditsAsync(); break;
+                case "save":
+                    if (Project.Current.HasEdits && !await Project.Current.SaveEditsAsync())
+                        throw new InvalidOperationException(
+                            "ArcGIS Pro could not save the edits; they are still pending (see Pro's notifications).");
+                    break;
+                case "discard":
+                    if (Project.Current.HasEdits && !await Project.Current.DiscardEditsAsync())
+                        throw new InvalidOperationException("ArcGIS Pro could not discard the edits.");
+                    break;
                 case "undo":
                 case "redo":
                     var manager = await QueuedTask.Run(() => MapUtil.ResolveMap(mapName).OperationManager);
@@ -158,9 +172,12 @@ namespace SalahAIBridge.Commands
                     ["has_unsaved_edits"] = Project.Current.HasEdits,
                     ["editing_enabled"] = Project.Current.IsEditingEnabled,
                 };
-                var map = string.IsNullOrWhiteSpace(mapName) ? MapUtil.ActiveView()?.Map : MapUtil.ResolveMap(mapName);
+                // the same map undo and redo act on (the active view's, else the project's first map)
+                Map map = null;
+                try { map = MapUtil.ResolveMap(mapName); } catch (InvalidOperationException) { /* no map at all */ }
                 if (map != null)
                 {
+                    d["map"] = map.Name;
                     var om = map.OperationManager;
                     d["can_undo"] = om.CanUndo;
                     d["can_redo"] = om.CanRedo;
@@ -176,13 +193,25 @@ namespace SalahAIBridge.Commands
         /// <summary>A feature layer or a standalone table of the map, by name.</summary>
         public static MapMember FindMember(Map map, string name)
         {
-            MapMember member = map.GetLayersAsFlattenedList().OfType<BasicFeatureLayer>()
-                .FirstOrDefault(l => string.Equals(l.Name, name, StringComparison.OrdinalIgnoreCase));
-            member ??= map.GetStandaloneTablesAsFlattenedList()
-                .FirstOrDefault(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase));
-            if (member == null)
-                throw new InvalidOperationException($"No feature layer or table '{name}' in map '{map.Name}'.");
-            return member;
+            // Never "the first one called that": an edit or a delete must not land on the wrong layer.
+            var layers = map.GetLayersAsFlattenedList().OfType<BasicFeatureLayer>().ToList();
+            var hits = layers.Where(l => string.Equals(l.Name, name, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (hits.Count == 0)
+                hits = layers.Where(l => string.Equals(MapUtil.PathOf(l), name.Replace('\\', '/'),
+                    StringComparison.OrdinalIgnoreCase)).ToList();
+            if (hits.Count > 1)
+                throw new InvalidOperationException(
+                    $"{hits.Count} layers are named '{name}' in map '{map.Name}'. Say which one by its path: " +
+                    string.Join(" | ", hits.Select(MapUtil.PathOf)) + ".");
+            if (hits.Count == 1) return hits[0];
+
+            var tables = map.GetStandaloneTablesAsFlattenedList()
+                .Where(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (tables.Count > 1)
+                throw new InvalidOperationException(
+                    $"{tables.Count} tables are named '{name}' in map '{map.Name}'. Rename one of them.");
+            if (tables.Count == 1) return tables[0];
+            throw new InvalidOperationException($"No feature layer or table '{name}' in map '{map.Name}'.");
         }
 
         public static Table TableOf(MapMember member) => member switch

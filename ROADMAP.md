@@ -69,9 +69,16 @@ Legend: ✅ done · 🟡 partial / stub · ⬜ planned
   backend-free tests.
 - ✅ Add-in **0.1.7**: `run_gp` fixed (it failed for every tool), the user's selection, a layer's display
   (`live_layer`), and edits through Pro's own edit session (`live_edit`: undoable `EditOperation`).
-- ✅ Round-trip verification against a running ArcGIS Pro 3.7: ping, layers, query, add_layer, run_gp,
+- ✅ Round-trip verification against a running ArcGIS Pro (3.8.1): ping, layers, query, add_layer, run_gp,
   selection, layer_info / layer_set, edit_features, edit_session (scripted, and in `test_full_e2e.py`).
-  `zoom_to`, `export_layout` and `add_database` were not part of that run.
+- ✅ Add-in **0.1.8**: the Start/Stop button shows the real state, requests from web pages are refused, list
+  arguments for `run_gp`, two layers of one name are refused instead of guessed, `zoom_to` and `export_layout`
+  (pdf, png, jpg, tif, svg) verified live, Publish no longer replaces anything unasked and publishes from the
+  active map, dialogs follow Pro's theme with Cancel and plain error messages, an in-process preview server.
+  `add_database` has still not been run in a live session.
+- ✅ **`pro_layout`**: print layouts laid out for you (four templates, any page size), built inside the open
+  session or in an `.aprx`, with a preview image and notes. Not done: map series, graticules, a table frame,
+  multi-map layouts (small multiples), and the dialogs' light theme has not been looked at.
 - ⬜ Server-side defense-in-depth: enforce read-only / confirm inside the add-in
   too (not just the Python client).
 

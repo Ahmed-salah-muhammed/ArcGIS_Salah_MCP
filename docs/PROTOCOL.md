@@ -10,13 +10,18 @@ against it.
   `2026` (override with env `ARCGIS_BRIDGE_PORT`). Never bind a routable IP.
 - **One endpoint:** `POST /cmd`. (Optionally `GET /health` for a no-auth liveness
   check returning `{"ok":true,"data":"alive"}`.)
-- **Content-Type:** `application/json; charset=utf-8`.
+- **Content-Type:** `application/json; charset=utf-8`. Required: a body declared as anything else is refused
+  (HTTP 415). The body is a JSON object of at most 8 MB (HTTP 413 beyond that).
 
 ## Authentication
 
 None. The listener binds `127.0.0.1` only (never a routable interface), so it is
 reachable solely from processes on the same machine. This is a local developer
 tool — there is no token; `POST /cmd` is accepted from any loopback client.
+
+One kind of local client is refused since add-in 0.1.8: a web page. A page open in the user's browser can also
+reach `127.0.0.1`, so a request that carries an `Origin` header gets HTTP 403, and because the body must be
+declared as JSON a page cannot send a command with a plain form or a `no-cors` fetch either.
 
 ## Envelope
 
@@ -34,7 +39,7 @@ Response body:
 ```
 
 HTTP status is `200` for both ok/err application results; non-200 only for
-transport failures (400 bad request / 404 / 500).
+transport failures (400 bad request / 403 from a web page / 404 / 413 too large / 415 not JSON / 500).
 
 ## Execution rule
 
@@ -46,13 +51,13 @@ thread awaits that task, then serializes the result.
 
 | `command` | `params` | `data` returned |
 | --- | --- | --- |
-| `ping` | — | `{ protocol_version, addin_version, project, project_path, maps[], layouts[], active_view }` |
-| `list_layers` | `{ map? }` | `{ map, layers: [{name, type, visible}] }` |
-| `zoom_to` | `{ layer, selection? }` | `{ layer, extent }` |
-| `query` | `{ layer, where?, fields?, limit? }` | `{ fields, rows[], returned }` |
-| `run_gp` | `{ tool, args[], kwargs{} }` | `{ tool, outputs[] }` (outputs added to active map) |
-| `add_layer` | `{ path }` | `{ added, map }` |
-| `export_layout` | `{ layout, out_path, dpi? }` | `{ output, dpi }` |
+| `ping` | — | `{ protocol_version, addin_version, project, project_path, maps[], layouts[], active_view, active_map, active_layout, has_unsaved_edits, busy, last_transport_error }` |
+| `list_layers` | `{ map? }` | `{ map, layers: [{name, type, visible, path?}] }` |
+| `zoom_to` | `{ layer, selection?, map? }` | `{ layer, map, extent }` |
+| `query` | `{ layer, where?, fields?, limit?, map? }` | `{ map, fields, rows[], returned }` |
+| `run_gp` | `{ tool, args[], env{} }` (`kwargs` is read as `env`) | `{ tool, outputs[], messages[], via, steps[] }` (outputs added to active map) |
+| `add_layer` | `{ path, map? }` | `{ added, type, map }` |
+| `export_layout` | `{ layout, out_path, dpi? }` | `{ output, format, dpi, bytes }` |
 | `add_toolbox` | `{ path }` | `{ path, registered, already_registered, steps[] }` |
 | `add_database` | `{ path }` | `{ path, registered, already_registered, steps[] }` |
 | `get_request` | `{ clear? }` | `{ pending, kind, text, created_at }` (what the user queued from the ribbon) |
@@ -63,13 +68,23 @@ thread awaits that task, then serializes the result.
 | `edit_session` | `{ action: status\|undo\|redo\|save\|discard, map? }` | `{ action, has_unsaved_edits, editing_enabled, can_undo, can_redo, undo_stack[] }` |
 
 ### Notes per command
-- **`ping`** — cheap health/context read; safe to call often.
+- **`ping`** — cheap health/context read; safe to call often. It always answers: when the main CIM thread is
+  busy for more than 8 s (a long tool, a dialog such as "trust the code source") the reply is
+  `{ busy: true, protocol_version, addin_version, note }` instead of a client timeout. `active_view` is the
+  active map's name, else the caption of the pane in front; `active_layout` is set when a layout view is in
+  front. `last_transport_error` is the last failure of the listener itself (not of a command), with its time.
+- **A layer is named by its name or by its path** (`Group/Layer`, as `list_layers` gives it for a layer in a
+  group or a repeated name). Two layers of the same name are refused with their paths; a command never acts on
+  "the first layer called that" (an edit or a delete would land on whichever is higher in the Contents pane).
 - **`run_gp`** — builds the arguments with `Geoprocessing.MakeValueArray` inside `QueuedTask.Run` and starts
   `Geoprocessing.ExecuteToolAsync(tool, values, env, flags: ...)` on the UI dispatcher. Until add-in 0.1.7 the
   call bound to the overload that takes a `CancelableProgressor`, with null, and threw NullReferenceException
   for every tool. Fallbacks: `CancelableProgressor.None`, then without adding outputs to the map. Returns
-  `{ tool, outputs[], via, steps[] }`. `tool` is `toolbox.Tool` (`management.AddField`); a layer name of the
-  active map is a valid input. Verified live.
+  `{ tool, outputs[], messages[], via, steps[] }` (`messages` are the tool's warnings). `tool` is
+  `toolbox.Tool` (`management.AddField`); a layer name of the active map is a valid input. An element of `args`
+  that is a JSON array is a multivalue parameter (0.1.8; it used to arrive as the text `["A","B"]`). `env` are
+  geoprocessing environments, not named parameters. A call that could not be STARTED is tried the next way;
+  once the tool is running its failure is final, so a tool is never run twice. Verified live.
 - **`selection`** (0.1.7) — `get` reads `Map.GetSelection()`; with `layer` it also returns that layer's
   selected rows (only the `fields` asked for). `select` is `FeatureLayer.Select(where, method)` with `method`
   new | add | remove | and. `clear` clears one layer or the whole map. It changes no data.
@@ -89,19 +104,26 @@ thread awaits that task, then serializes the result.
 - **No active view** — commands that take `map?` use the active map view's map, or the project's first map
   when no map view is active (after a geoprocessing tool the focus can be on another pane).
 - **Errors** from any handler are `{ ok:false, error, type, where }`; `where` is the first stack frame.
-- **`zoom_to`** — `MapView.Active.ZoomToAsync(layer)` (or to the layer's
-  selection when `selection: true`).
-- **`export_layout`** — resolve the layout by name from the active project,
-  `layout.ExportAsync(new PDFFormat{ Resolution = dpi, OutputFileName = out_path })`.
+- **`zoom_to`** — zooms a view of the map to the layer's extent (any layer type), or to the layer's selection
+  when `selection: true`. With no active map view, the first open view of that map is used (the open views are
+  read on the UI thread). An empty layer is an error, not a zoom to nowhere.
+- **`export_layout`** — resolves the layout by name and exports it in the format of `out_path`'s extension:
+  `.pdf` (300 dpi unless given), `.png`, `.jpg`, `.tif`, `.svg` (200 dpi). `out_path` must be a full path; its
+  folder is created; the path is validated before and the file checked after (`Layout.Export` returns nothing).
+- **`add_layer`** — a path on disk is normalised first (`C:/data\x.gdb/roads` made Pro answer "unsupported
+  data type"); a URL is left as it is. A missing file and a layer Pro could not create are errors.
+- **`edit_features` / `edit_session`** — `saved` is what `Project.SaveEditsAsync` answered, and a failed save or
+  discard is an error (0.1.8; the reply used to say saved whatever Pro answered).
 - **`add_toolbox`** (add-in 0.1.4+) — registers an existing `.atbx`/`.tbx`/`.pyt` in the open project's
   Toolboxes with the public `ItemFactory.Create` + `Project.AddItem`, verified against
   `Project.GetItems<GeoprocessingProjectItem>()`; attempts are returned in `steps`.
 - **`add_database`** (add-in 0.1.5+) — adds an existing `.sde` connection file (or a `.gdb`) to the open
   project's Databases with the same public `ItemFactory.Create` + `Project.AddItem` route, verified against
   `Project.GetItems<GDBProjectItem>()`. `pro_egdb_connection action=create` calls it after writing the file.
-- **`get_request`** — returns the request the user parked from the ribbon (Create
-  Web App prompt / Publish); `kind` is `web_app` or `publish`, `text` is what they
-  typed. Pass `{"clear": true}` to consume it. Lets the agent pick up the user's intent.
+- **`get_request`** — what the user last did from the ribbon, for the agent to carry on from (written since
+  0.1.8; before that nothing ever set it). `kind` is `publish` | `web_app` | `dashboard` | `deploy`; `text` is a
+  JSON document: the published item ids and folder, the generated folder and preview address, or the repository
+  and live address. Pass `{"clear": true}` to consume it.
 
 ## Client-side safety policy
 
@@ -127,10 +149,13 @@ defense-in-depth follow-up.)
 
 | Situation | Response |
 | --- | --- |
-| Malformed JSON | HTTP 400, `{"ok":false,"error":"bad request: ..."}` |
-| Unknown command | HTTP 200, `{"ok":false,"error":"unknown command 'x'"}` |
+| Malformed JSON, a body that is not an object, a missing or non-text `command` | HTTP 400, `{"ok":false,"error":"bad request: ..."}` |
+| A request with an `Origin` header (a web page) | HTTP 403 |
+| A body larger than 8 MB / not declared as JSON | HTTP 413 / 415 |
+| Unknown command | HTTP 200, `{"ok":false,"error":"unknown command 'x' (SalahAIBridge <version> knows: ...)"}` |
 | Handler threw | HTTP 200, `{"ok":false,"error":"<message>","type":"<ExceptionType>"}` |
-| No open project / no active view | HTTP 200, `{"ok":false,"error":"no active project/view"}` |
+| No open project / no map | HTTP 200, `{"ok":false,"error":"No project is open in ArcGIS Pro."}` / `"No map is open in this project."` |
+| Two layers of the name given | HTTP 200, `{"ok":false,"error":"2 layers are named 'x' ... Say which one by its path: ..."}` |
 
 ## Python client (`live/client.py`) responsibilities
 

@@ -11,6 +11,7 @@ anywhere.
 """
 from __future__ import annotations
 
+import html
 import json
 import shutil
 from importlib import resources
@@ -37,7 +38,11 @@ def create_web_app(
     basemap: str = "topo-vector",
     widgets: list[str] | None = None,
     description: str | None = None,
+    portal_url: str | None = None,
 ) -> dict:
+    """``portal_url`` is the portal the items live in; the default is ARCGIS_PORTAL_URL (ArcGIS Online).
+    The ribbon passes the portal ArcGIS Pro is signed in to: an app generated for an Enterprise portal
+    used to look for its web map on arcgis.com."""
     if not webmap_id and not layer_item_ids:
         return err("Provide either webmap_id or layer_item_ids.")
 
@@ -52,7 +57,7 @@ def create_web_app(
     app_config = {
         "title": title,
         "description": description or "",
-        "portalUrl": CONFIG.portal_url,
+        "portalUrl": (portal_url or CONFIG.portal_url).rstrip("/"),
         "webmapId": webmap_id,
         "layerItemIds": layer_item_ids or [],
         "basemap": basemap,
@@ -69,7 +74,7 @@ def create_web_app(
     index_html = (
         _template_text("index.html")
         .replace("__JS_SDK_VERSION__", CONFIG.js_sdk_version)
-        .replace("__APP_TITLE__", title)
+        .replace("__APP_TITLE__", html.escape(title))    # a title is text, not markup
     )
     (out / "index.html").write_text(index_html, encoding="utf-8")
 
@@ -90,7 +95,7 @@ def _main() -> None:
     """stdin JSON runner for the 'Create Web App' ribbon button.
 
     Reads ``{"title","webmap_id","layer_item_ids","out_dir","basemap",
-    "widgets","description"}`` from stdin and prints one
+    "widgets","description","portal_url"}`` from stdin and prints one
     ``SALAH_RESULT:<envelope-json>`` line — the same contract the C# add-in uses
     for the deploy pipeline (see webapp/github.py).
     """
@@ -98,7 +103,7 @@ def _main() -> None:
     import sys
 
     try:
-        raw = sys.stdin.read().lstrip("﻿")  # tolerate a UTF-8 BOM on stdin
+        raw = sys.stdin.read().lstrip("\ufeff")  # tolerate a UTF-8 BOM on stdin
         payload = json.loads(raw) if raw.strip() else {}
     except Exception as exc:  # noqa: BLE001
         print("SALAH_RESULT:" + json.dumps(err(f"bad input: {exc}")), flush=True)
@@ -112,6 +117,7 @@ def _main() -> None:
         basemap=payload.get("basemap") or "topo-vector",
         widgets=payload.get("widgets") or None,
         description=payload.get("description") or None,
+        portal_url=payload.get("portal_url") or None,
     )
     print("SALAH_RESULT:" + json.dumps(result), flush=True)
 

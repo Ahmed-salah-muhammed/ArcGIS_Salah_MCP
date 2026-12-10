@@ -148,6 +148,60 @@ def test_a_dataset_another_process_holds_is_reported_as_locked(fc, tmp_path, mon
 LAYER = "mcp_e2e_sites"
 
 
+# --- a print layout, built and exported for real ----------------------------------------------------------
+
+def test_a_layout_is_built_exported_and_replaced_in_a_project(fc, tmp_path):
+    """pro_layout on an .aprx that is not open in ArcGIS Pro: every template builds, the page is exported, the
+    elements are the named ones, and asking again with overwrite replaces the layout instead of adding one."""
+    from arcgis_pro_salah_mcp.pro import layout
+
+    source = next(iter(sorted(Path(arcpy.GetInstallInfo()["InstallDir"]).glob("Resources/**/*.aprx"))), None)
+    if source is None:
+        pytest.skip("no .aprx ships with this ArcGIS Pro to start a throwaway project from")
+    project = str(tmp_path / "layout_e2e.aprx")
+
+    def prepare():
+        # in a function of its own: ArcPy keeps the .aprx locked while ANY object of this project is alive
+        # (a loop variable is enough), and the layout could then not be saved into it
+        template = arcpy.mp.ArcGISProject(str(source))
+        template.saveACopy(project)
+        del template
+        aprx = arcpy.mp.ArcGISProject(project)
+        for old in aprx.listMaps():
+            aprx.deleteItem(old)
+        aprx.createMap("Sites", "MAP").addDataFromPath(fc)
+        aprx.save()
+
+    def saved_layouts():
+        aprx = arcpy.mp.ArcGISProject(project)
+        return {lay.name: {e.name for e in lay.listElements()} for lay in aprx.listLayouts()}
+
+    prepare()
+
+    pdf = str(tmp_path / "out" / "sites.pdf")
+    made = layout.create_layout(project, "Survey sites in Cairo, 2026", subtitle="Status of each site",
+                                legend_labels={"sites": "Survey site"}, sources="Test data", author="e2e",
+                                export=pdf, options={"inset": False})
+    assert made["ok"], made
+    data = made["data"]
+    assert data["layout"] == "Survey sites in Cairo, 2026" and data["saved"] is True and data["where"] == project
+    assert Path(pdf).stat().st_size > 2000 and Path(data["preview"]).stat().st_size > 2000
+    assert data["changed_in_map"]["renamed_layers"] == {"sites": "Survey site"}
+    assert any("geographic coordinate system" in n for n in data["notes"])     # the test data is in degrees
+
+    names = saved_layouts()["Survey sites in Cairo, 2026"]
+    assert {"Map Frame", "Title", "Subtitle", "Legend", "Scale Bar", "North Arrow", "Credits"} <= names
+
+    for template in ("title_bar", "title_block", "minimal"):
+        again = layout.create_layout(project, "Survey sites in Cairo, 2026", template=template, sources="Test data",
+                                     preview=False, options={"overwrite": True, "inset": False})
+        assert again["ok"], (template, again)
+        assert again["data"]["replaced_existing_layout"] is True and again["data"]["saved"] is True
+    assert list(saved_layouts()) == ["Survey sites in Cairo, 2026"]            # replaced, not piled up
+    missing = layout.create_layout(project, "x", map_name="No such map", preview=False)
+    assert missing["ok"] is False and missing["code"] == "bad_layout_spec" and "Sites" in missing["error"]
+
+
 def _live_ready() -> str | None:
     if os.environ.get("ARCGIS_E2E_LIVE", "").lower() not in ("1", "true", "yes", "on"):
         return "set ARCGIS_E2E_LIVE=1 to run the checks that change the open ArcGIS Pro session"

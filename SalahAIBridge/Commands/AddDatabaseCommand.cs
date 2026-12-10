@@ -26,6 +26,8 @@ namespace SalahAIBridge.Commands
         {
             string path = ParamUtil.GetString(@params, "path")
                 ?? throw new ArgumentException("add_database requires 'path'.");
+            if (ArcGIS.Desktop.Core.Project.Current == null)
+                throw new InvalidOperationException("No project is open in ArcGIS Pro.");
             path = Path.GetFullPath(path).TrimEnd('\\', '/');
             bool isSde = path.EndsWith(".sde", StringComparison.OrdinalIgnoreCase);
             bool isGdb = path.EndsWith(".gdb", StringComparison.OrdinalIgnoreCase);

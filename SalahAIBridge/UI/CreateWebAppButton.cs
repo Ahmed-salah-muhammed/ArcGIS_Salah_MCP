@@ -1,12 +1,12 @@
 using System;
-using System.Diagnostics;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text.Json;
-using System.Threading.Tasks;
+using System.Text.RegularExpressions;
+using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Documents;
-using System.Windows.Media;
 
 using ArcGIS.Desktop.Core;
 using ArcGIS.Desktop.Framework.Threading.Tasks;
@@ -14,167 +14,206 @@ using ArcGIS.Desktop.Framework.Threading.Tasks;
 namespace SalahAIBridge
 {
     /// <summary>
-    /// Salah_MCP_CreateAppBtn ("Deploy Web App") — a dark-themed wizard that pushes
-    /// the locally generated static web app to GitHub and (optionally) enables
-    /// GitHub Pages for a live URL.
+    /// Salah_MCP_CreateAppBtn — the <b>Deploy Web App</b> button (the class name is historical; Config.daml is
+    /// the source of truth for which class backs which caption). It pushes a generated web app folder to a
+    /// GitHub repository and can switch GitHub Pages on, with the SAME pipeline the MCP tool
+    /// <c>webapp_github_pipeline</c> uses (arcgis_pro_salah_mcp.webapp.github; the token goes in on stdin,
+    /// never on the command line).
     ///
-    /// It shells out to Pro's Python running the SAME pipeline exposed as the MCP
-    /// tool <c>webapp_github_pipeline</c> (arcgis_pro_salah_mcp.webapp.github), with
-    /// the token passed on stdin (never argv). Note: the MCP server is stdio and the
-    /// add-in is itself the loopback server, so there is no localhost endpoint to
-    /// POST to — the synchronous shell-out is what returns the live URL here.
+    /// The repository it creates is PUBLIC, so this button is careful about what it pushes: the folder
+    /// offered is the one Create Web App / Create Dashboard just wrote (it used to be a fixed
+    /// "webapp-build" even after a dashboard was generated elsewhere); the folder must look like a
+    /// generated app (index.html and config.js); and the user confirms the file count, the size and the
+    /// word "public" before anything is sent. A folder typed one level too high used to upload the whole
+    /// project, .aprx and geodatabase included.
     /// </summary>
     internal class CreateWebAppButton : ArcGIS.Desktop.Framework.Contracts.Button
     {
-        private const string DefaultProPython =
-            @"C:\Program Files\ArcGIS\Pro\bin\Python\envs\arcgispro-py3\python.exe";
+        private const string Title = "Salah MCP — Deploy Web App";
+        private static bool _busy;
 
-        // palette
-        private static Brush BgDark => Hex("#252526");
-        private static Brush InputBg => Hex("#1e1e1e");
-        private static Brush Accent => Hex("#007acc");
-        private static Brush BtnBg => Hex("#3e3e42");
-        private static Brush Gray => Hex("#aaaaaa");
-        private static readonly FontFamily Seg = new("Segoe UI");
+        private sealed class Input
+        {
+            public string RepoName, Token, AppDir, DeployMode;
+        }
 
         protected override async void OnClick()
         {
+            if (_busy)
+            {
+                Ui.Info("A deployment is already running. Wait for it to finish, or cancel it in its window.", Title);
+                return;
+            }
             try
             {
-                // sensible default web-app folder (env override → <project>\webapp-build → MyDocuments)
-                string defaultDir = Environment.GetEnvironmentVariable("ARCGIS_WEBAPP_OUT");
+                string defaultDir = Session.LastOutputDir ?? Environment.GetEnvironmentVariable("ARCGIS_WEBAPP_OUT");
                 if (string.IsNullOrWhiteSpace(defaultDir))
                 {
-                    string projHome = await QueuedTask.Run(() => Project.Current?.HomeFolderPath);
-                    defaultDir = !string.IsNullOrEmpty(projHome)
-                        ? Path.Combine(projHome, "webapp-build")
-                        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "webapp-build");
+                    string home = await QueuedTask.Run(() => Project.Current?.HomeFolderPath);
+                    defaultDir = Path.Combine(
+                        !string.IsNullOrEmpty(home) ? home : Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+                        "webapp-build");
                 }
 
                 var input = ShowWizard(defaultDir);
                 if (input == null) return;
 
-                var (win, label) = ShowProgress("Creating repository and pushing files…");
-                DeployResult res;
-                try { res = await DeployAsync(input); }
-                finally { win.Close(); }
+                using var cts = new CancellationTokenSource();
+                var progress = new ProgressWindow(Title, "Creating the repository and pushing the files…", cts.Cancel);
+                ProPython.Result res;
+                _busy = true;
+                try
+                {
+                    res = await ProPython.RunModuleAsync("arcgis_pro_salah_mcp.webapp.github", new
+                    {
+                        repo_name = input.RepoName,
+                        token = input.Token,
+                        deploy_mode = input.DeployMode,
+                        app_dir = input.AppDir,
+                    }, progress.Report, cts.Token);
+                }
+                finally
+                {
+                    _busy = false;
+                    progress.Close();
+                }
 
-                if (res.Ok)
+                if (res.Cancelled)
                 {
-                    string msg = $"✓ Repository:\n{res.RepositoryUrl}\n\nFiles pushed: {res.FilesPushed}";
-                    if (!string.IsNullOrEmpty(res.ProductionUrl))
-                        msg += $"\n\n🌐 Live site (give Pages ~1 min to build):\n{res.ProductionUrl}";
-                    var open = MessageBox.Show(msg + "\n\nOpen in the browser now?",
-                        "Salah MCP — Deploy Web App", MessageBoxButton.YesNo, MessageBoxImage.Information);
-                    if (open == MessageBoxResult.Yes)
-                        OpenUrl(res.ProductionUrl ?? res.RepositoryUrl);
+                    Ui.Info("The deployment was cancelled. Files that were already pushed stay in the repository.", Title);
+                    return;
                 }
-                else
+                if (!res.Ok)
                 {
-                    MessageBox.Show("Deploy failed:\n\n" + res.Error, "Salah MCP — Deploy Web App",
-                        MessageBoxButton.OK, MessageBoxImage.Error);
+                    string repoUrl = res.Data.ValueKind == JsonValueKind.Object &&
+                                     res.Data.TryGetProperty("repository_url", out var ru) && ru.ValueKind == JsonValueKind.String
+                        ? "\n\nRepository: " + ru.GetString() : "";
+                    Ui.Error("The web app was not deployed.",
+                        (res.Details == null ? res.Error : res.Error + "\n\n" + res.Details) + repoUrl, Title);
+                    return;
                 }
+
+                ShowResult(input, res.Data, progress.WasHidden);
             }
             catch (Exception ex)
             {
-                MessageBox.Show($"Deploy error: {ex.Message}", "Salah MCP — Deploy Web App");
+                Ui.Error("The deployment failed.", ex.Message, Title);
             }
         }
 
         // ---------------------------------------------------------------------
-        //  Wizard (dark theme, code-behind only)
+        //  The wizard
         // ---------------------------------------------------------------------
         private static Input ShowWizard(string defaultDir)
         {
-            var panel = new StackPanel { Background = BgDark };
+            var panel = new StackPanel();
+            panel.Children.Add(Ui.Label(
+                "Push a generated web app to a GitHub repository. The repository is public: anyone can see its files.",
+                12, muted: true, margin: new Thickness(0, 0, 0, 14)));
 
-            panel.Children.Add(Label("Deploy the generated web app to GitHub.", Gray, 12,
-                new Thickness(0, 0, 0, 14)));
+            panel.Children.Add(Ui.Label("Web app folder", margin: new Thickness(0, 0, 0, 4)));
+            var (dirRow, dirBox) = Ui.FolderRow(defaultDir);
+            panel.Children.Add(dirRow);
+            var folderInfo = Ui.Label("", 11, muted: true, margin: new Thickness(0, 4, 0, 0));
+            panel.Children.Add(folderInfo);
 
-            // Repository name
-            panel.Children.Add(Label("Repository / app name", null, 12, new Thickness(0, 0, 0, 4)));
-            var repoBox = TextInput("my-arcgis-app");
+            panel.Children.Add(Ui.Label("Repository name", margin: new Thickness(0, 12, 0, 4)));
+            var repoBox = Ui.Input(Session.Recall("deploy.repo", "my-arcgis-app"),
+                "Letters, digits, hyphens, underscores and dots. An existing repository of yours with this name is reused.");
             panel.Children.Add(repoBox);
 
-            // GitHub token + help link
-            panel.Children.Add(Label("GitHub Personal Access Token", null, 12, new Thickness(0, 12, 0, 4)));
-            var tokenBox = new PasswordBox
-            {
-                Background = InputBg, Foreground = Brushes.White, BorderBrush = BtnBg,
-                BorderThickness = new Thickness(1), Padding = new Thickness(6, 4, 6, 4),
-                FontSize = 13, FontFamily = Seg, CaretBrush = Brushes.White,
-            };
+            panel.Children.Add(Ui.Label("GitHub personal access token", margin: new Thickness(0, 12, 0, 4)));
+            var tokenBox = Ui.Secret();
+            tokenBox.ToolTip = "Used for this deployment only; it is not stored.";
             panel.Children.Add(tokenBox);
+            panel.Children.Add(Ui.Link("Create a token (classic, with the \"repo\" scope)",
+                () => Ui.OpenUrl("https://github.com/settings/tokens/new?scopes=repo&description=Salah%20MCP%20deploy"),
+                12, new Thickness(0, 5, 0, 0)));
 
-            var run = new Run("How to get a token?  Click here to generate one →");
-            var link = new Hyperlink(run) { Foreground = Accent };
-            link.Click += (_, _) => OpenUrl("https://github.com/settings/tokens");
-            panel.Children.Add(new TextBlock(link)
+            panel.Children.Add(Ui.Label("What to do", margin: new Thickness(0, 14, 0, 6)));
+            bool live = Session.Recall("deploy.mode", "upload") == "live";
+            var optUpload = Ui.Radio("Upload the files only", "mode", !live);
+            var optLive = Ui.Radio("Upload and publish as a website (GitHub Pages)", "mode", live);
+            var modes = new StackPanel();
+            modes.Children.Add(optUpload);
+            modes.Children.Add(optLive);
+            panel.Children.Add(modes);
+
+            var deploy = Ui.Primary("Deploy", 120);
+            var cancel = Ui.Secondary("Cancel", 90, isCancel: true);
+            panel.Children.Add(Ui.Buttons(deploy, cancel));
+
+            var window = Ui.Dialog(Title, panel, 500);
+
+            (int files, long bytes, string problem) Inspect(string dir)
             {
-                FontSize = 12, FontFamily = Seg, Margin = new Thickness(0, 5, 0, 0), Cursor = System.Windows.Input.Cursors.Hand,
-            });
+                if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+                    return (0, 0, "This folder does not exist. Generate the app first with Create Web App or Create Dashboard.");
+                if (!File.Exists(Path.Combine(dir, "index.html")) || !File.Exists(Path.Combine(dir, "config.js")))
+                    return (0, 0, "This is not a generated web app: it has no index.html and config.js. " +
+                                  "Choose the folder Create Web App or Create Dashboard wrote.");
+                int files = 0;
+                long bytes = 0;
+                foreach (var file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+                {
+                    if (file.Contains(Path.DirectorySeparatorChar + ".git" + Path.DirectorySeparatorChar)) continue;
+                    files++;
+                    try { bytes += new FileInfo(file).Length; } catch { /* unreadable: counted as 0 */ }
+                    if (files > 5000) break;
+                }
+                if (files > 200 || bytes > 25L * 1024 * 1024)
+                    return (files, bytes, $"This folder holds {files:N0} files ({bytes / 1048576.0:N1} MB): far more than a " +
+                                          "generated web app. It looks like the wrong folder, and everything in it would become public.");
+                return (files, bytes, null);
+            }
 
-            // Web app folder
-            panel.Children.Add(Label("Web app folder", null, 12, new Thickness(0, 14, 0, 4)));
-            var dirBox = TextInput(defaultDir);
-            panel.Children.Add(dirBox);
-
-            // Deploy mode
-            panel.Children.Add(Label("Deployment mode", null, 12, new Thickness(0, 14, 0, 6)));
-            var optUpload = new RadioButton
+            void Refresh()
             {
-                Content = "Just upload code (create repo + push files)",
-                GroupName = "mode", IsChecked = true, Foreground = Brushes.White, FontFamily = Seg,
-                FontSize = 13, Margin = new Thickness(0, 0, 0, 4),
-            };
-            var optLive = new RadioButton
-            {
-                Content = "Upload code & deploy live website (enable GitHub Pages)",
-                GroupName = "mode", Foreground = Brushes.White, FontFamily = Seg, FontSize = 13,
-            };
-            panel.Children.Add(optUpload);
-            panel.Children.Add(optLive);
-
-            // Buttons
-            var deploy = PillButton.Create("Deploy", 110, 30, Accent, Brushes.White, isDefault: true);
-            deploy.Margin = new Thickness(0, 0, 10, 0);
-
-            var cancel = PillButton.Create("Cancel", 90, 30, BtnBg, Brushes.White, isCancel: true);
-            var btnRow = new StackPanel
-            {
-                Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right,
-                Margin = new Thickness(0, 18, 0, 0),
-            };
-            btnRow.Children.Add(deploy);
-            btnRow.Children.Add(cancel);
-            panel.Children.Add(btnRow);
-
-            var window = new Window
-            {
-                Title = "Salah MCP — Deploy Web App",
-                Content = new Border { Background = BgDark, Padding = new Thickness(18), Child = panel },
-                Width = 480, SizeToContent = SizeToContent.Height, ResizeMode = ResizeMode.NoResize,
-                WindowStartupLocation = WindowStartupLocation.CenterScreen, Background = BgDark,
-            };
+                var (files, bytes, problem) = Inspect(dirBox.Text?.Trim().Trim('"'));
+                folderInfo.Text = problem ?? $"{files} files, {Math.Max(bytes / 1024.0, 0.1):N0} KB will be pushed.";
+                folderInfo.Foreground = problem == null ? Ui.Muted : Ui.Bad;
+            }
+            dirBox.TextChanged += (_, _) => Refresh();
+            Refresh();
 
             Input result = null;
             deploy.Click += (_, _) =>
             {
-                string repo = repoBox.Text?.Trim();
-                string token = tokenBox.Password;
-                if (string.IsNullOrWhiteSpace(repo) || string.IsNullOrWhiteSpace(token))
+                string dir = dirBox.Text?.Trim().Trim('"');
+                var (files, bytes, problem) = Inspect(dir);
+                if (problem != null)
                 {
-                    MessageBox.Show("Repository name and GitHub token are both required.",
-                        "Salah MCP — Deploy Web App");
+                    Ui.Warn(problem, Title);
+                    dirBox.Focus();
                     return;
                 }
-                result = new Input
+                string typed = repoBox.Text?.Trim() ?? "";
+                // GitHub itself replaces every other character with a hyphen; the pushes must use the same name
+                string repo = Regex.Replace(typed, @"[^A-Za-z0-9._-]+", "-").Trim('-', '.');
+                if (repo.Length == 0 || repo.Length > 100)
                 {
-                    RepoName = repo,
-                    Token = token,
-                    AppDir = dirBox.Text?.Trim(),
-                    DeployMode = optLive.IsChecked == true ? "live" : "upload",
-                };
+                    Ui.Warn("Give the repository a name (letters, digits, hyphens, underscores and dots; 100 at most).", Title);
+                    repoBox.Focus();
+                    return;
+                }
+                string token = tokenBox.Password?.Trim();
+                if (string.IsNullOrWhiteSpace(token))
+                {
+                    Ui.Warn("Paste a GitHub personal access token. The link under the box creates one.", Title);
+                    tokenBox.Focus();
+                    return;
+                }
+                bool pages = optLive.IsChecked == true;
+                if (!Ui.Confirm(
+                        $"{files} files ({Math.Max(bytes / 1024.0, 0.1):N0} KB) from\n{dir}\n\nwill be pushed to the PUBLIC " +
+                        $"GitHub repository \"{repo}\"" + (repo != typed ? $" (GitHub's form of \"{typed}\")" : "") +
+                        (pages ? " and published as a website" : "") +
+                        ".\n\nAnyone on the internet can read a public repository. Continue?", Title))
+                    return;
+
+                result = new Input { RepoName = repo, Token = token, AppDir = dir, DeployMode = pages ? "live" : "upload" };
+                Session.Remember("deploy.repo", repo);
+                Session.Remember("deploy.mode", result.DeployMode);
                 window.DialogResult = true;
             };
 
@@ -183,175 +222,76 @@ namespace SalahAIBridge
         }
 
         // ---------------------------------------------------------------------
-        //  Deploy via Pro's Python (the webapp.github pipeline; token on stdin)
+        //  The result: links, and an honest account of anything that did not work
         // ---------------------------------------------------------------------
-        private static async Task<DeployResult> DeployAsync(Input input)
+        private static void ShowResult(Input input, JsonElement data, bool wasHidden)
         {
-            string py = ResolveProPython();
-            if (py == null)
-                return new DeployResult { Ok = false,
-                    Error = "Could not locate arcgispro-py3 python.exe. Set ARCGIS_PRO_PYTHON to its full path." };
+            string Str(string name) =>
+                data.ValueKind == JsonValueKind.Object && data.TryGetProperty(name, out var v) &&
+                v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+            int Int(string name) =>
+                data.ValueKind == JsonValueKind.Object && data.TryGetProperty(name, out var v) &&
+                v.ValueKind == JsonValueKind.Number ? v.GetInt32() : 0;
 
-            var psi = new ProcessStartInfo
-            {
-                FileName = py,
-                RedirectStandardInput = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            };
-            psi.ArgumentList.Add("-m");
-            psi.ArgumentList.Add("arcgis_pro_salah_mcp.webapp.github");
+            string repoUrl = Str("repository_url"), liveUrl = Str("production_url"), pagesError = Str("pages_error");
+            int pushed = Int("files_pushed"), total = Int("files_total");
+            var errors = new List<string>();
+            if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("push_errors", out var pe) &&
+                pe.ValueKind == JsonValueKind.Array)
+                errors = pe.EnumerateArray().Select(e => e.GetString()).Where(e => e != null).ToList();
+            bool wantedPages = input.DeployMode == "live";
 
-            using var proc = new Process { StartInfo = psi };
-            proc.Start();
-
-            string payload = JsonSerializer.Serialize(new
-            {
-                repo_name = input.RepoName,
-                token = input.Token,
-                deploy_mode = input.DeployMode,
-                app_dir = input.AppDir,
-            });
-            await proc.StandardInput.WriteAsync(payload);
-            proc.StandardInput.Close();
-
-            var outTask = proc.StandardOutput.ReadToEndAsync();
-            var errTask = proc.StandardError.ReadToEndAsync();
-            await Task.WhenAll(outTask, errTask);
-            await proc.WaitForExitAsync();
-            string stdout = outTask.Result, stderr = errTask.Result;
-
-            const string marker = "SALAH_RESULT:";
-            int idx = stdout.LastIndexOf(marker, StringComparison.Ordinal);
-            if (idx < 0)
-            {
-                string detail = string.IsNullOrWhiteSpace(stderr) ? stdout : stderr;
-                if (detail.Contains("No module named", StringComparison.OrdinalIgnoreCase))
-                    detail += "\n\nInstall the package into arcgispro-py3:\n" +
-                              "\"…\\arcgispro-py3\\python.exe\" -m pip install -e .";
-                return new DeployResult { Ok = false, Error = "pipeline failed: " + detail.Trim() };
-            }
-
-            string json = stdout[(idx + marker.Length)..].Trim();
-            int nl = json.IndexOfAny(new[] { '\r', '\n' });
-            if (nl >= 0) json = json[..nl].Trim();
-
-            using var doc = JsonDocument.Parse(json);
-            var root = doc.RootElement;
-            bool ok = root.TryGetProperty("ok", out var okEl) && okEl.GetBoolean();
-            if (!ok)
-            {
-                string e = root.TryGetProperty("error", out var ee) ? ee.GetString() : "unknown error";
-                return new DeployResult { Ok = false, Error = e };
-            }
-
-            var data = root.GetProperty("data");
-            return new DeployResult
-            {
-                Ok = true,
-                RepositoryUrl = data.TryGetProperty("repository_url", out var ru) ? ru.GetString() : null,
-                ProductionUrl = data.TryGetProperty("production_url", out var pu) && pu.ValueKind == JsonValueKind.String
-                                ? pu.GetString() : null,
-                FilesPushed = data.TryGetProperty("files_pushed", out var fp) && fp.ValueKind == JsonValueKind.Number
-                              ? fp.GetInt32() : 0,
-            };
-        }
-
-        // ---------------------------------------------------------------------
-        //  helpers
-        // ---------------------------------------------------------------------
-        private static (Window window, TextBlock label) ShowProgress(string message)
-        {
-            var label = new TextBlock
-            {
-                Text = message, Foreground = Brushes.White, FontFamily = Seg, FontSize = 13,
-                TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 14),
-            };
             var panel = new StackPanel();
-            panel.Children.Add(label);
-            panel.Children.Add(new ProgressBar
+            bool clean = errors.Count == 0 && (!wantedPages || liveUrl != null);
+            panel.Children.Add(Ui.Label(clean ? "The web app was deployed." : "The web app was deployed, with problems.",
+                13, bold: true, margin: new Thickness(0, 0, 0, 10)));
+
+            panel.Children.Add(Ui.Label("Repository", 11, muted: true));
+            if (repoUrl != null)
+                panel.Children.Add(Ui.Link(repoUrl, () => Ui.OpenUrl(repoUrl), 13, new Thickness(0, 0, 0, 8)));
+            panel.Children.Add(Ui.Label(
+                total > 0 ? $"{pushed} of {total} files pushed." : $"{pushed} files pushed.",
+                12, muted: true, margin: new Thickness(0, 0, 0, 8)));
+
+            if (liveUrl != null)
             {
-                IsIndeterminate = true, Height = 10, Foreground = Accent, Background = InputBg,
-                BorderThickness = new Thickness(0),
-            });
-
-            // Explicit "Hide" — tucks the window to the taskbar so you can go do
-            // something else while the deploy keeps running in the background.
-            // Restore it any time from the taskbar; it closes itself when done.
-            var hide = PillButton.Create("Hide", 90, 28, BtnBg, Brushes.White);
-            hide.HorizontalAlignment = HorizontalAlignment.Right;
-            hide.Margin = new Thickness(0, 16, 0, 0);
-            panel.Children.Add(hide);
-
-            // Modeless + a normal title bar so you can minimize / move / resize it
-            // and keep working in ArcGIS Pro while the deploy runs in the background.
-            // Not Topmost, and shown in the taskbar so it can be restored after hiding.
-            var win = new Window
-            {
-                Title = "Salah MCP — Deploying (running in background)",
-                Content = new Border { Background = BgDark, Padding = new Thickness(20), Child = panel },
-                Width = 420, Height = 175, MinWidth = 320, MinHeight = 140,
-                SizeToContent = SizeToContent.Manual, ResizeMode = ResizeMode.CanResize,
-                WindowStartupLocation = WindowStartupLocation.CenterScreen, Background = BgDark,
-                WindowStyle = WindowStyle.SingleBorderWindow, ShowInTaskbar = true, Topmost = false,
-            };
-            hide.Click += (_, _) => win.WindowState = WindowState.Minimized;
-            win.Show();
-            return (win, label);
-        }
-
-        private static TextBox TextInput(string text) => new()
-        {
-            Text = text ?? "", Background = InputBg, Foreground = Brushes.White, BorderBrush = BtnBg,
-            BorderThickness = new Thickness(1), Padding = new Thickness(6, 4, 6, 4),
-            FontSize = 13, FontFamily = Seg, CaretBrush = Brushes.White,
-        };
-
-        private static TextBlock Label(string text, Brush fg, double size, Thickness margin) => new()
-        {
-            Text = text, Foreground = fg ?? Brushes.White, FontFamily = Seg, FontSize = size,
-            TextWrapping = TextWrapping.Wrap, Margin = margin,
-        };
-
-        private static void OpenUrl(string url)
-        {
-            try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
-            catch { /* ignore */ }
-        }
-
-        private static string ResolveProPython()
-        {
-            string env = Environment.GetEnvironmentVariable("ARCGIS_PRO_PYTHON")
-                         ?? Environment.GetEnvironmentVariable("CLI_ANYTHING_ARCGIS_PYTHON");
-            if (!string.IsNullOrWhiteSpace(env) && File.Exists(env))
-                return env;
-            try
-            {
-                string exe = Process.GetCurrentProcess().MainModule?.FileName;
-                if (!string.IsNullOrEmpty(exe))
-                {
-                    string candidate = Path.Combine(Path.GetDirectoryName(exe), "Python", "envs", "arcgispro-py3", "python.exe");
-                    if (File.Exists(candidate)) return candidate;
-                }
+                panel.Children.Add(Ui.Label("Website (GitHub needs about a minute to build it the first time)", 11, muted: true));
+                panel.Children.Add(Ui.Link(liveUrl, () => Ui.OpenUrl(liveUrl), 13, new Thickness(0, 0, 0, 8)));
             }
-            catch { /* ignore */ }
-            return File.Exists(DefaultProPython) ? DefaultProPython : null;
-        }
+            else if (wantedPages)
+            {
+                var warn = Ui.Label(
+                    "The website was NOT switched on: " + (pagesError ?? "GitHub refused to enable Pages.") +
+                    " Give the token the Pages permission (fine-grained: Pages and Administration = Read and write; " +
+                    "classic: the repo scope), or switch Pages on in the repository's Settings > Pages.",
+                    12, margin: new Thickness(0, 0, 0, 8));
+                warn.Foreground = Ui.Bad;
+                panel.Children.Add(warn);
+            }
 
-        private static SolidColorBrush Hex(string hex) => new((Color)ColorConverter.ConvertFromString(hex));
+            if (errors.Count > 0)
+            {
+                var warn = Ui.Label($"{errors.Count} file(s) were not pushed. First: {errors[0]}", 12,
+                    margin: new Thickness(0, 0, 0, 8));
+                warn.Foreground = Ui.Bad;
+                panel.Children.Add(warn);
+            }
 
-        private sealed class Input
-        {
-            public string RepoName, Token, AppDir, DeployMode;
-        }
+            AppRequest.Set("deploy", JsonSerializer.Serialize(new
+            {
+                repository_url = repoUrl, production_url = liveUrl, files_pushed = pushed, files_total = total,
+                app_dir = input.AppDir, pages_error = pagesError, push_errors = errors,
+            }));
 
-        private sealed class DeployResult
-        {
-            public bool Ok;
-            public string RepositoryUrl, ProductionUrl, Error;
-            public int FilesPushed;
+            var open = Ui.Primary(liveUrl != null ? "Open the website" : "Open the repository", 170);
+            var close = Ui.Secondary("Close", 90, isCancel: true);
+            panel.Children.Add(Ui.Buttons(open, close));
+            var window = Ui.Dialog(Title, panel, 520);
+            open.Click += (_, _) => Ui.OpenUrl(liveUrl ?? repoUrl);
+            close.Click += (_, _) => window.Close();
+            if (wasHidden)
+                Ui.Notify("Salah MCP — Deploy finished", liveUrl ?? repoUrl ?? "The files were pushed.");
+            window.ShowDialog();
         }
     }
 }

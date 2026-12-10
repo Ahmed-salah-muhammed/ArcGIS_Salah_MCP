@@ -29,6 +29,8 @@ namespace SalahAIBridge.Commands
         {
             string path = ParamUtil.GetString(@params, "path")
                 ?? throw new ArgumentException("add_toolbox requires 'path'.");
+            if (ArcGIS.Desktop.Core.Project.Current == null)
+                throw new InvalidOperationException("No project is open in ArcGIS Pro.");
             path = Path.GetFullPath(path);
             if (!Extensions.Any(e => path.EndsWith(e, StringComparison.OrdinalIgnoreCase)))
                 throw new ArgumentException($"'{path}' is not a toolbox ({string.Join(", ", Extensions)}).");

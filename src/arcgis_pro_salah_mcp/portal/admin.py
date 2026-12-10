@@ -31,7 +31,7 @@ def _forbidden(exc: Exception, what: str, gis: Any = None) -> dict:
 
 
 def _admin(gis: Any):
-    mgr = gis.admin
+    mgr = getattr(gis, "admin", None)   # arcgis 2.4.2 (ArcGIS Pro 3.6) sets .admin only for administrators
     if mgr is None:
         raise PermissionError("403: org administration is not available to this account.")
     return mgr

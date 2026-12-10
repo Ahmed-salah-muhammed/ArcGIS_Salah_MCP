@@ -5,17 +5,15 @@ namespace SalahAIBridge.Commands
 {
     /// <summary>
     /// <c>get_request</c> — params <c>{ clear? }</c> → <c>{ pending, kind, text,
-    /// created_at }</c>. Returns the last request the user queued from the ribbon
-    /// (Create Web App prompt / Publish) so the agent can pick it up and execute it.
-    /// Pass <c>{"clear": true}</c> to consume it. No project access -> no QueuedTask.
+    /// created_at }</c>. Returns what the user last did from the ribbon (<c>kind</c>: publish | web_app |
+    /// dashboard | deploy; <c>text</c>: a JSON document with the item ids, folders and addresses) so the
+    /// agent can carry on from it. Pass <c>{"clear": true}</c> to consume it. No project access -> no QueuedTask.
     /// </summary>
     public sealed class GetRequestCommand : ICommand
     {
         public Task<object> ExecuteAsync(JsonElement @params)
         {
-            object data = AppRequest.Snapshot();
-            if (ParamUtil.GetBool(@params, "clear"))
-                AppRequest.Clear();
+            object data = AppRequest.Snapshot(ParamUtil.GetBool(@params, "clear"));
             return Task.FromResult(data);
         }
     }

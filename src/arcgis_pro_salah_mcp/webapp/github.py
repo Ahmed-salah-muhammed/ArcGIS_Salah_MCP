@@ -20,6 +20,9 @@ from .._result import err, guard, ok
 from ..config import CONFIG
 
 GITHUB_API = "https://api.github.com"
+# what a generated app is: three files and a few KB. Far more than that is the wrong folder.
+MAX_FILES = 200
+MAX_BYTES = 25 * 1024 * 1024
 _API_VERSION = "2022-11-28"
 
 
@@ -57,13 +60,23 @@ def github_pipeline(repo_name: str, token: str, deploy_mode: str = "upload",
     if not repo_name or not token:
         return err("repo_name and token are required.")
 
-    requests = _requests()
     src = Path(app_dir or CONFIG.webapp_output_dir).resolve()
     if not src.is_dir():
         return err(f"web app folder not found: {src} (generate it first with webapp_create).")
     files = _collect(src)
     if not files:
         return err(f"no files to deploy in {src}.")
+    # The repository is PUBLIC. A folder typed one level too high would publish the whole project
+    # (.aprx, geodatabase, documents), so only something that looks like a generated app is pushed.
+    names = {rel for rel, _ in files}
+    size = sum(p.stat().st_size for _, p in files)
+    if "index.html" not in names or len(files) > MAX_FILES or size > MAX_BYTES:
+        return err(
+            f"{src} does not look like a generated web app ({len(files)} files, {size / 1048576:.1f} MB, "
+            f"{'no ' if 'index.html' not in names else ''}index.html). Nothing was pushed: the repository is "
+            f"public. Generate the app with webapp_create and deploy that folder.", code="not_a_web_app")
+
+    requests = _requests()          # only now: the folder is checked before anything can be sent
 
     h = _headers(token)
 
@@ -121,6 +134,7 @@ def github_pipeline(repo_name: str, token: str, deploy_mode: str = "upload",
 
     # 4. optionally enable GitHub Pages
     production_url = None
+    pages_error = None
     if str(deploy_mode).lower() in ("live", "deploy", "pages", "website"):
         pg = requests.post(
             f"{GITHUB_API}/repos/{owner}/{repo_name}/pages", headers=h, timeout=30,
@@ -128,13 +142,19 @@ def github_pipeline(repo_name: str, token: str, deploy_mode: str = "upload",
         )
         if pg.status_code in (201, 409):   # created / already enabled
             production_url = f"https://{owner}.github.io/{repo_name}/"
+        else:
+            # a deployment "as a website" that has no website must say so, not look like a success
+            pages_error = f"GitHub Pages was not enabled (HTTP {pg.status_code}): {pg.text[:160]}"
 
     payload = {
         "repository_url": f"https://github.com/{owner}/{repo_name}",
         "production_url": production_url,
         "files_pushed": pushed,
+        "files_total": len(files),
         "deploy_mode": deploy_mode,
     }
+    if pages_error:
+        payload["pages_error"] = pages_error
     if push_errors:   # some files landed, some didn't — report the stragglers
         payload["push_errors"] = push_errors
     return ok(payload)
@@ -150,7 +170,7 @@ def _main() -> None:
     import sys
 
     try:
-        raw = sys.stdin.read()
+        raw = sys.stdin.read().lstrip("\ufeff")  # tolerate a UTF-8 BOM on stdin
         payload = json.loads(raw) if raw.strip() else {}
     except Exception as exc:  # noqa: BLE001
         print("SALAH_RESULT:" + json.dumps(err(f"bad input: {exc}")), flush=True)

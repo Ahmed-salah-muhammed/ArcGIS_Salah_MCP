@@ -18,20 +18,24 @@ namespace SalahAIBridge.Commands
         /// <summary>The named map, or the active view's map when <paramref name="mapName"/> is blank.</summary>
         public static Map ResolveMap(string mapName)
         {
+            if (Project.Current == null)
+                throw new InvalidOperationException("No project is open in ArcGIS Pro.");
             if (string.IsNullOrWhiteSpace(mapName))
             {
                 var active = ActiveView()?.Map
-                    ?? Project.Current?.GetItems<MapProjectItem>().FirstOrDefault()?.GetMap();
+                    ?? Project.Current.GetItems<MapProjectItem>().FirstOrDefault()?.GetMap();
                 if (active == null)
                     throw new InvalidOperationException("No map is open in this project.");
                 return active;
             }
 
-            var item = Project.Current?
+            var item = Project.Current
                 .GetItems<MapProjectItem>()
                 .FirstOrDefault(m => string.Equals(m.Name, mapName, StringComparison.OrdinalIgnoreCase));
             if (item == null)
-                throw new InvalidOperationException($"Map '{mapName}' not found.");
+                throw new InvalidOperationException(
+                    $"Map '{mapName}' not found. Maps: " +
+                    string.Join(", ", Project.Current.GetItems<MapProjectItem>().Select(m => m.Name)) + ".");
             return item.GetMap();
         }
 
@@ -44,13 +48,37 @@ namespace SalahAIBridge.Commands
         /// </summary>
         public static MapView ActiveView() => MapView.Active;
 
+        /// <summary>"Group/Sub group/Layer": how a layer is told apart from another of the same name.</summary>
+        public static string PathOf(Layer layer)
+        {
+            var parts = new List<string> { layer.Name };
+            var parent = layer.Parent as Layer;
+            while (parent != null)
+            {
+                parts.Insert(0, parent.Name);
+                parent = parent.Parent as Layer;
+            }
+            return string.Join("/", parts);
+        }
+
+        /// <summary>
+        /// The layer called <paramref name="name"/> (or addressed by its "Group/Layer" path). Two layers of the
+        /// same name are refused instead of silently taking the first: an edit or a delete would otherwise land
+        /// on whichever comes first in the Contents pane.
+        /// </summary>
         public static Layer FindLayer(Map map, string name)
         {
-            var layer = map.GetLayersAsFlattenedList()
-                .FirstOrDefault(l => string.Equals(l.Name, name, StringComparison.OrdinalIgnoreCase));
-            if (layer == null)
+            var all = map.GetLayersAsFlattenedList();
+            var hits = all.Where(l => string.Equals(l.Name, name, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (hits.Count == 0)
+                hits = all.Where(l => string.Equals(PathOf(l), name.Replace('\\', '/'), StringComparison.OrdinalIgnoreCase)).ToList();
+            if (hits.Count == 0)
                 throw new InvalidOperationException($"Layer '{name}' not found in map '{map.Name}'.");
-            return layer;
+            if (hits.Count > 1)
+                throw new InvalidOperationException(
+                    $"{hits.Count} layers are named '{name}' in map '{map.Name}'. Say which one by its path: " +
+                    string.Join(" | ", hits.Select(PathOf)) + ". (If the paths are the same too, rename one of the layers.)");
+            return hits[0];
         }
 
         public static FeatureLayer FindFeatureLayer(Map map, string name)
