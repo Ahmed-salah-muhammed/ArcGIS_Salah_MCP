@@ -534,7 +534,7 @@ and the publish script run against the real portal with private `mcp_test_addin*
 - `get_request` is now written by every ribbon action (it was dead: nothing ever called `AppRequest.Set`).
 - The four shell-outs all use stdin JSON + `SALAH_RESULT:` now, Publish included.
 
-## Add-in 0.1.9 — fixes from the review of 2026-12-10 (not released)
+## Add-in 0.1.9 — fixes from the review of 2026-12-10 (released as addin-v0.1.9)
 A read-only multi-agent review of the 0.1.8 change found these; each is fixed with a test in `tests/test_core.py`.
 - **Publish, Replace ticked (Tile / Vector Tile)**: 0.1.8 lifted delete protection and removed every hosted layer,
   package and definition of that title (a hosted FEATURE layer included) before the new layer was even staged.
